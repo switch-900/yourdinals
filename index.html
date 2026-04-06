@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Oodinals — Create Your Custom App URL</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0a0a0a; color: #e5e5e5; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 2rem 1rem; }
+  h1 { font-size: 1.5rem; font-weight: 700; background: linear-gradient(135deg, #a855f7, #ec4899); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: .25rem; }
+  .subtitle { color: #737373; font-size: .875rem; margin-bottom: 2rem; }
+  .card { background: #171717; border: 1px solid #262626; border-radius: 1rem; padding: 1.5rem; width: 100%; max-width: 520px; }
+  .card + .card { margin-top: 1.25rem; }
+  label { display: block; font-size: .75rem; font-weight: 600; color: #a3a3a3; text-transform: uppercase; letter-spacing: .05em; margin-bottom: .35rem; }
+  input[type="text"] { width: 100%; padding: .55rem .75rem; background: #0a0a0a; border: 1px solid #333; border-radius: .5rem; color: #e5e5e5; font-size: .9rem; outline: none; transition: border-color .15s; }
+  input[type="text"]:focus { border-color: #a855f7; }
+  input[type="text"]::placeholder { color: #525252; }
+  .field + .field { margin-top: 1rem; }
+  .row { display: flex; gap: .75rem; }
+  .row > .field { flex: 1; min-width: 0; }
+  select { width: 100%; padding: .55rem .75rem; background: #0a0a0a; border: 1px solid #333; border-radius: .5rem; color: #e5e5e5; font-size: .9rem; outline: none; transition: border-color .15s; appearance: none; cursor: pointer; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%23737373'%3E%3Cpath d='M6 8L1 3h10z'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right .75rem center; }
+  select:focus { border-color: #a855f7; }
+  .check-row { display: flex; align-items: center; gap: .5rem; margin-top: .5rem; }
+  .check-row input[type="checkbox"] { accent-color: #a855f7; width: 1rem; height: 1rem; cursor: pointer; }
+  .check-row label { font-size: .8rem; color: #a3a3a3; cursor: pointer; text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .preview-label { font-size: .75rem; font-weight: 600; color: #a3a3a3; text-transform: uppercase; letter-spacing: .05em; margin-bottom: .5rem; }
+  .preview-header { display: flex; align-items: center; gap: .5rem; padding: .75rem 1rem; background: linear-gradient(to bottom, rgba(23,23,23,.8), rgba(23,23,23,.5)); border: 1px solid #333; border-radius: .75rem; margin-bottom: 1rem; }
+  .preview-name { font-size: 1.15rem; font-weight: 700; background: linear-gradient(135deg, #a855f7, #ec4899); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .preview-badge { font-size: .65rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: #d4d4d4; background: rgba(64,64,64,.4); padding: .2rem .5rem; border-radius: .35rem; border: 1px solid rgba(64,64,64,.4); }
+  .url-box { width: 100%; min-height: 4.5rem; padding: .6rem .75rem; background: #0a0a0a; border: 1px solid #333; border-radius: .5rem; color: #a855f7; font-size: .75rem; font-family: 'SF Mono', 'Fira Code', monospace; word-break: break-all; line-height: 1.5; cursor: text; user-select: all; }
+  .btn-row { display: flex; gap: .5rem; margin-top: .75rem; }
+  button { flex: 1; padding: .6rem 1rem; border: none; border-radius: .5rem; font-size: .85rem; font-weight: 600; cursor: pointer; transition: opacity .15s; }
+  button:hover { opacity: .85; }
+  .btn-copy { background: #a855f7; color: #fff; }
+  .btn-open { background: #262626; color: #e5e5e5; border: 1px solid #404040; }
+  .toast { position: fixed; bottom: 1.5rem; left: 50%; transform: translateX(-50%); background: #16a34a; color: #fff; padding: .5rem 1.25rem; border-radius: .5rem; font-size: .85rem; font-weight: 600; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .toast.show { opacity: 1; }
+  .footer { margin-top: 2rem; font-size: .7rem; color: #525252; }
+  .footer a { color: #a855f7; text-decoration: none; }
+  .footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+
+<h1>Custom App URL Builder</h1>
+<p class="subtitle">Rebrand Oodinals with your own name — no code needed</p>
+
+<!-- Input fields -->
+<div class="card">
+  <div class="field">
+    <label for="appName">App Name</label>
+    <input type="text" id="appName" placeholder="Oodinals" maxlength="80">
+  </div>
+  <div class="field">
+    <label for="pageTitle">Page Title <span style="color:#525252; text-transform:none; font-weight:400">(browser tab)</span></label>
+    <input type="text" id="pageTitle" placeholder="Leave blank to keep default" maxlength="200">
+  </div>
+  <div class="field">
+    <label for="badge">Badge</label>
+    <input type="text" id="badge" placeholder="Alpha" maxlength="30">
+    <div class="check-row">
+      <input type="checkbox" id="noBadge">
+      <label for="noBadge">Hide badge entirely</label>
+    </div>
+  </div>
+  <div class="row">
+    <div class="field">
+      <label for="theme">Color Theme</label>
+      <select id="theme">
+        <option value="">Default (user's choice)</option>
+        <option value="purple">Purple</option>
+        <option value="orange">Bitcoin (Orange)</option>
+        <option value="blue">Blue</option>
+        <option value="green">Green</option>
+        <option value="cyan">Cyan</option>
+        <option value="rose">Rose</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="accent">Accent Color <span style="color:#525252; text-transform:none; font-weight:400">(hex)</span></label>
+      <input type="text" id="accent" placeholder="Override theme" maxlength="30">
+    </div>
+  </div>
+</div>
+
+<!-- Developer Fee -->
+<div class="card">
+  <div class="preview-label" style="margin-bottom:.75rem">Developer Fee <span style="color:#525252; text-transform:none; font-weight:400; font-size:.7rem">— earn sats on every inscription made through your link</span></div>
+  <div class="field">
+    <label for="feeAddress">Your Bitcoin Address</label>
+    <input type="text" id="feeAddress" placeholder="bc1p..." maxlength="120">
+  </div>
+  <div class="row">
+    <div class="field">
+      <label for="feeAmount">Amount <span style="color:#525252; text-transform:none; font-weight:400">(sats)</span></label>
+      <input type="text" id="feeAmount" placeholder="1000" maxlength="10">
+    </div>
+    <div class="field">
+      <label for="feeMode">Charged</label>
+      <select id="feeMode">
+        <option value="total">Once per batch</option>
+        <option value="perItem">Per inscription</option>
+      </select>
+    </div>
+  </div>
+  <div class="field">
+    <label for="feeLabel">Label <span style="color:#525252; text-transform:none; font-weight:400">(shown to user)</span></label>
+    <input type="text" id="feeLabel" placeholder="Platform fee" maxlength="60">
+  </div>
+</div>
+
+<!-- Live preview -->
+<div class="card">
+  <div class="preview-label">Preview</div>
+  <div class="preview-header">
+    <span class="preview-name" id="previewName">Oodinals</span>
+    <span class="preview-badge" id="previewBadge">Alpha</span>
+  </div>
+
+  <div class="preview-label">Your URL</div>
+  <div class="url-box" id="urlOutput"></div>
+  <div class="btn-row">
+    <button class="btn-copy" id="btnCopy">Copy URL</button>
+    <button class="btn-open" id="btnOpen">Open ↗</button>
+  </div>
+</div>
+
+<div class="footer">Powered by <a href="https://0rdinals.com/oodinals">Oodinals</a></div>
+<div class="toast" id="toast">Copied!</div>
+
+<script>
+(function () {
+  const BASE = 'https://0rdinals.com/oodinals';
+  const $ = (id) => document.getElementById(id);
+
+  const fields = { appName: $('appName'), pageTitle: $('pageTitle'), badge: $('badge'), accent: $('accent'), theme: $('theme') };
+  const feeFields = { address: $('feeAddress'), amount: $('feeAmount'), mode: $('feeMode'), label: $('feeLabel') };
+  const noBadgeCheck = $('noBadge');
+  const previewName = $('previewName');
+  const previewBadge = $('previewBadge');
+  const urlOutput = $('urlOutput');
+  const toast = $('toast');
+
+  const THEME_COLORS = { purple: '#a855f7', orange: '#f97316', blue: '#3b82f6', green: '#22c55e', cyan: '#06b6d4', rose: '#f43f5e' };
+
+  // Disable badge text when "hide badge" is checked
+  noBadgeCheck.addEventListener('change', function () {
+    fields.badge.disabled = noBadgeCheck.checked;
+    if (noBadgeCheck.checked) fields.badge.value = '';
+    buildUrl();
+  });
+
+  function buildUrl() {
+    const app = {};
+    const name = fields.appName.value.trim();
+    const title = fields.pageTitle.value.trim();
+    const badge = noBadgeCheck.checked ? 'none' : fields.badge.value.trim();
+    const accent = fields.accent.value.trim();
+    const theme = fields.theme.value;
+
+    if (name) app.name = name;
+    if (title) app.title = title;
+    if (badge) app.badge = badge;
+    if (accent) app.accent = accent;
+    if (theme) app.theme = theme;
+
+    // Update preview
+    previewName.textContent = name || 'Oodinals';
+    const previewColor = accent || (theme && THEME_COLORS[theme]) || '';
+    if (previewColor) { previewName.style.background = previewColor; previewName.style.WebkitBackgroundClip = 'text'; previewName.style.WebkitTextFillColor = 'transparent'; }
+    else { previewName.style.background = ''; previewName.style.WebkitBackgroundClip = ''; previewName.style.WebkitTextFillColor = ''; }
+
+    if (badge === 'none') {
+      previewBadge.style.display = 'none';
+    } else {
+      previewBadge.style.display = '';
+      previewBadge.textContent = badge || 'Alpha';
+    }
+
+    // Build developer fee if address + amount provided
+    var devFee = null;
+    var feeAddr = feeFields.address.value.trim();
+    var feeAmt = parseInt(feeFields.amount.value.trim(), 10);
+    var feeLabel = feeFields.label.value.trim();
+    var feePerItem = feeFields.mode.value === 'perItem';
+    if (feeAddr && feeAmt > 0) {
+      devFee = { address: feeAddr, amountSats: feeAmt };
+      if (feeLabel) devFee.description = feeLabel;
+      if (feePerItem) devFee.perItem = true;
+    }
+
+    if (Object.keys(app).length === 0 && !devFee) {
+      urlOutput.textContent = BASE;
+      return BASE;
+    }
+
+    var payload = {};
+    if (Object.keys(app).length > 0) payload.app = app;
+    if (devFee) payload.developerFee = devFee;
+    var json = JSON.stringify(payload);
+    var b64 = btoa(json).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    var url = BASE + '#oodl_json=' + b64;
+    urlOutput.textContent = url;
+    return url;
+  }
+
+  // Live update on every keystroke / change
+  Object.values(fields).forEach(function (el) {
+    el.addEventListener('input', buildUrl);
+    el.addEventListener('change', buildUrl);
+  });
+  Object.values(feeFields).forEach(function (el) {
+    el.addEventListener('input', buildUrl);
+    el.addEventListener('change', buildUrl);
+  });
+
+  $('btnCopy').addEventListener('click', function () {
+    const url = buildUrl();
+    navigator.clipboard.writeText(url).then(function () {
+      toast.classList.add('show');
+      setTimeout(function () { toast.classList.remove('show'); }, 1500);
+    }).catch(function () {
+      // Fallback
+      prompt('Copy this URL:', url);
+    });
+  });
+
+  $('btnOpen').addEventListener('click', function () {
+    window.open(buildUrl(), '_blank', 'noopener');
+  });
+
+  // Initial render
+  buildUrl();
+})();
+</script>
+</body>
+</html>
