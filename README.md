@@ -19,3 +19,21 @@ baseline, detect motion from fast amplitude change, locate by matching the
 per-link disturbance against a scatter-plus-shadow model for every floor cell,
 and read breathing from the 0.1 to 0.6 Hz spectral peak when the person is still.
 In the simulation the position lands within about 0.65 m (median).
+
+### Live from your own WiFi
+
+A web page cannot read the WiFi card, so `wifi-vision/bridge.py` does it locally
+(Python 3, standard library only):
+
+    python3 wifi-vision/bridge.py     # then open http://localhost:8765
+    python3 wifi-vision/bridge.py --demo   # synthetic data, no WiFi needed
+
+It reads the connected network's signal strength a few times a second, the
+networks in range, and the ARP table, using `iw`/`nmcli` (Linux), `netsh`
+(Windows) or CoreWLAN/`system_profiler` (macOS). It listens on 127.0.0.1 only
+and sends nothing elsewhere. The page then shows every network on a ring at its
+estimated distance, a spectrum wall of what the card hears, and flags movement
+that disturbs your link. An ordinary WiFi card reports signal strength only, so
+live mode gives no position or breathing; those need CSI hardware such as an
+ESP32. On macOS, `pip3 install pyobjc-framework-CoreWLAN` gives 5 readings a
+second instead of one every few seconds.

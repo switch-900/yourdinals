@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Local WiFi bridge for wifi-vision.
+
+Reads what this computer's own WiFi card reports (signal strength of the
+connected network, the list of networks in range, devices in the ARP table)
+and serves it, together with the 3D page, on http://localhost:8765.
+
+    python3 bridge.py            # real data from this machine
+    python3 bridge.py --demo     # synthetic data, to try the page without WiFi
+
+Standard library only. It listens on 127.0.0.1 only and sends nothing to
+any other host. It runs read-only OS commands: iw / nmcli on Linux,
+netsh on Windows, CoreWLAN or system_profiler on macOS, and arp / ip neigh.
+"""
+import argparse
+import json
+import math
+import os
+import platform
+import random
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAC_RE = r"(?:[0-9A-Fa-f]{1,2}[:-]){5}[0-9A-Fa-f]{1,2}"
+
+
+def run(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace").stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def chan_to_freq(ch):
+    ch = int(ch)
+    if ch == 14:
+        return 2484
+    if ch <= 13:
+        return 2407 + 5 * ch
+    return 5000 + 5 * ch
+
+
+def freq_to_chan(f):
+    f = int(float(f))
+    if f == 2484:
+        return 14
+    if f < 3000:
+        return (f - 2407) // 5
+    if f > 5925:
+        return (f - 5950) // 5
+    return (f - 5000) // 5
+
+
+def norm_mac(m):
+    return ":".join(p.zfill(2) for p in re.split("[:-]", m.lower()))
+
+
+# ───────────── parsers: plain text in, dicts out (unit-testable) ─────────────
+
+def parse_iw_link(text):
+    m = re.search(r"Connected to (" + MAC_RE + ")", text)
+    if not m:
+        return None
+    out = {"bssid": norm_mac(m.group(1))}
+    for key, pat, conv in (("ssid", r"SSID: (.*)", str), ("freq", r"freq: ([\d.]+)", lambda v: int(float(v))),
+                           ("rssi", r"signal: (-?[\d.]+)", float), ("rate", r"tx bitrate: ([\d.]+)", float)):
+        m = re.search(pat, text)
+        if m:
+            out[key] = conv(m.group(1).strip())
+    return out
+
+
+def parse_iw_scan(text):
+    aps = []
+    for block in re.split(r"(?m)^BSS ", text)[1:]:
+        mac = re.match(MAC_RE, block)
+        sig = re.search(r"signal: (-?[\d.]+)", block)
+        freq = re.search(r"freq: ([\d.]+)", block)
+        if not (mac and sig and freq):
+            continue
+        ssid = re.search(r"(?m)^\s*SSID: (.*)$", block)
+        aps.append({"bssid": norm_mac(mac.group(0)), "ssid": ssid.group(1).strip() if ssid else "",
+                    "rssi": float(sig.group(1)), "freq": int(float(freq.group(1)))})
+    return aps
+
+
+def parse_nmcli(text):
+    """nmcli -t -f BSSID,SSID,CHAN,FREQ,SIGNAL dev wifi list"""
+    aps = []
+    for line in text.splitlines():
+        f = [p.replace("\\:", ":") for p in re.split(r"(?<!\\):", line)]
+        if len(f) < 5 or not re.fullmatch(MAC_RE, f[0]):
+            continue
+        try:
+            aps.append({"bssid": norm_mac(f[0]), "ssid": f[1], "freq": int(f[3].split()[0]),
+                        "rssi": int(f[4]) / 2 - 100})          # NetworkManager reports quality 0-100
+        except ValueError:
+            pass
+    return aps
+
+
+def parse_proc_wireless(text):
+    for line in text.splitlines()[2:]:
+        f = line.split()
+        if len(f) >= 4:
+            return {"iface": f[0].rstrip(":"), "rssi": float(f[3].rstrip("."))}
+    return None
+
+
+def parse_netsh_interfaces(text):
+    def get(label):
+        m = re.search(r"(?mi)^\s*" + label + r"\s*:\s*(.+?)\s*$", text)
+        return m.group(1) if m else None
+    sig = get("Signal")
+    if not sig:
+        return None
+    out = {"ssid": get("SSID") or "", "rssi": int(sig.rstrip("%")) / 2 - 100}
+    rssi = get("Rssi")
+    if rssi:
+        out["rssi"] = float(rssi)
+    b = get("(?:AP )?BSSID")
+    if b and re.fullmatch(MAC_RE, b):
+        out["bssid"] = norm_mac(b)
+    ch = get("Channel")
+    if ch and ch.isdigit():
+        out["freq"] = chan_to_freq(ch)
+    rate = get(r"Transmit rate \(Mbps\)")
+    if rate:
+        out["rate"] = float(rate)
+    return out
+
+
+def parse_netsh_networks(text):
+    """netsh wlan show networks mode=bssid"""
+    aps, ssid, cur = [], "", None
+    for line in text.splitlines():
+        m = re.match(r"\s*SSID \d+\s*:\s*(.*)", line)
+        if m:
+            ssid = m.group(1).strip()
+            continue
+        m = re.match(r"\s*BSSID \d+\s*:\s*(" + MAC_RE + ")", line)
+        if m:
+            cur = {"bssid": norm_mac(m.group(1)), "ssid": ssid}
+            aps.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.match(r"\s*Signal\s*:\s*(\d+)%", line)
+        if m:
+            cur["rssi"] = int(m.group(1)) / 2 - 100
+        m = re.match(r"\s*Channel\s*:\s*(\d+)", line)
+        if m:
+            cur["freq"] = chan_to_freq(m.group(1))
+    return [a for a in aps if "rssi" in a and "freq" in a]
+
+
+def parse_system_profiler(text):
+    """system_profiler SPAirPortDataType -json  ->  (link, aps)"""
+    try:
+        ifaces = json.loads(text)["SPAirPortDataType"][0]["spairport_airport_interfaces"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None, []
+
+    def net(d):
+        sig = re.match(r"\s*(-?\d+)", str(d.get("spairport_signal_noise", "")))
+        ch = re.match(r"\s*(\d+)", str(d.get("spairport_network_channel", "")))
+        if not (sig and ch):
+            return None
+        name = d.get("_name", "")
+        return {"ssid": name, "bssid": d.get("spairport_network_bssid") or "name:" + name,
+                "rssi": float(sig.group(1)), "freq": chan_to_freq(ch.group(1))}
+    for i in ifaces:
+        cur = net(i.get("spairport_current_network_information") or {})
+        others = [n for n in map(net, i.get("spairport_airport_other_local_wireless_networks") or []) if n]
+        if cur or others:
+            return cur, ([cur] if cur else []) + others
+    return None, []
+
+
+def parse_arp(text):
+    """Works on `ip neigh`, `arp -a` (macOS, Linux) and `arp -a` (Windows)."""
+    seen = {}
+    for line in text.splitlines():
+        ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+        mac = re.search(MAC_RE, line)
+        if not (ip and mac) or "FAILED" in line or "incomplete" in line:
+            continue
+        m = norm_mac(mac.group(0))
+        first = int(ip.group(1).split(".")[0])
+        if m in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00") or m.startswith("01:00:5e") or first >= 224:
+            continue
+        seen[ip.group(1)] = m
+    return [{"ip": ip, "mac": mac} for ip, mac in seen.items()]
+
+
+# ───────────── samplers ─────────────
+
+class Linux:
+    name, rate = "Linux (iw / nmcli)", 5.0
+
+    def __init__(self):
+        m = re.search(r"Interface (\S+)", run(["iw", "dev"])) if shutil.which("iw") else None
+        self.iface = m.group(1) if m else None
+
+    def link(self):
+        if self.iface:
+            got = parse_iw_link(run(["iw", "dev", self.iface, "link"]))
+            if got:
+                return got
+        try:
+            with open("/proc/net/wireless") as f:
+                return parse_proc_wireless(f.read())
+        except OSError:
+            return None
+
+    def scan(self):
+        aps = parse_nmcli(run(["nmcli", "-t", "-f", "BSSID,SSID,CHAN,FREQ,SIGNAL", "dev", "wifi", "list"])) if shutil.which("nmcli") else []
+        if not aps and self.iface:
+            aps = parse_iw_scan(run(["iw", "dev", self.iface, "scan", "dump"]))
+        return aps
+
+    def gateway(self):
+        m = re.search(r"default via (\S+)", run(["ip", "route", "show", "default"]))
+        return m.group(1) if m else None
+
+    def neighbours(self):
+        return parse_arp(run(["ip", "neigh"]) or run(["arp", "-a"]))
+
+
+class Windows:
+    name, rate = "Windows (netsh)", 2.0
+
+    def link(self):
+        return parse_netsh_interfaces(run(["netsh", "wlan", "show", "interfaces"]))
+
+    def scan(self):
+        return parse_netsh_networks(run(["netsh", "wlan", "show", "networks", "mode=bssid"]))
+
+    def gateway(self):
+        m = re.search(r"(?m)^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)", run(["route", "print", "-4"]))
+        return m.group(1) if m else None
+
+    def neighbours(self):
+        return parse_arp(run(["arp", "-a"]))
+
+
+class Mac:
+    """Fast path: CoreWLAN through PyObjC (pip install pyobjc-framework-CoreWLAN).
+    Fallback: system_profiler, which takes seconds per reading, too slow to see movement."""
+
+    def __init__(self):
+        self.cw = None
+        try:
+            import CoreWLAN  # type: ignore
+            self.cw = CoreWLAN.CWWiFiClient.sharedWiFiClient().interface()
+        except Exception:
+            pass
+        self.name = "macOS (CoreWLAN)" if self.cw else "macOS (system_profiler, slow)"
+        self.rate = 5.0 if self.cw else 0.3
+        self._aps = []
+
+    def link(self):
+        if self.cw:
+            rssi = self.cw.rssiValue()
+            if not rssi:
+                return None
+            ch = self.cw.wlanChannel()
+            return {"ssid": self.cw.ssid() or "", "bssid": self.cw.bssid() or "name:" + (self.cw.ssid() or ""), "rssi": float(rssi),
+                    "freq": chan_to_freq(ch.channelNumber()) if ch else 2437, "rate": float(self.cw.transmitRate() or 0)}
+        link, self._aps = parse_system_profiler(run(["system_profiler", "SPAirPortDataType", "-json"], timeout=30))
+        return link
+
+    def scan(self):
+        if self.cw:
+            try:
+                nets = self.cw.cachedScanResults() or []
+                return [{"ssid": n.ssid() or "", "bssid": n.bssid() or "name:" + (n.ssid() or ""), "rssi": float(n.rssiValue()),
+                         "freq": chan_to_freq(n.wlanChannel().channelNumber())} for n in nets]
+            except Exception:
+                return []
+        return self._aps
+
+    def gateway(self):
+        m = re.search(r"gateway: (\S+)", run(["route", "-n", "get", "default"]))
+        return m.group(1) if m else None
+
+    def neighbours(self):
+        return parse_arp(run(["arp", "-an"]))
+
+
+class Demo:
+    name, rate = "demo (synthetic, not your network)", 5.0
+    APS = [("home-2g", "02:00:00:00:00:01", 2437, -48), ("home-5g", "02:00:00:00:00:02", 5180, -55), ("neighbour", "02:00:00:00:00:03", 2412, -71),
+           ("cafe", "02:00:00:00:00:04", 2462, -80), ("", "02:00:00:00:00:05", 5500, -84), ("printer", "02:00:00:00:00:06", 2437, -66)]
+
+    def __init__(self):
+        self.t0 = time.time()
+
+    def link(self):
+        t = time.time() - self.t0
+        moving = 12 < t % 40 < 22                        # someone walks through the link every 40 s
+        shifted = 22 <= t % 40 < 32                      # then stands in it
+        rssi = -48 + (random.gauss(0, 3.5) if moving else random.gauss(0, 0.4)) - (5 if shifted else 0)
+        return {"ssid": "home-2g", "bssid": self.APS[0][1], "freq": 2437, "rssi": float(round(rssi)), "rate": 144.4}
+
+    def scan(self):
+        return [{"ssid": s, "bssid": b, "freq": f, "rssi": r + random.randint(-2, 2)} for s, b, f, r in self.APS]
+
+    def gateway(self):
+        return "192.168.1.1"
+
+    def neighbours(self):
+        return [{"ip": "192.168.1.1", "mac": "02:00:00:00:00:01"}, {"ip": "192.168.1.23", "mac": "02:00:00:aa:bb:01"}, {"ip": "192.168.1.40", "mac": "02:00:00:aa:bb:02"}]
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))                      # documentation address; UDP connect sends no packet
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+# ───────────── shared state + polling threads ─────────────
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data = {}                                   # kind -> (seq, payload)
+
+    def put(self, kind, payload):
+        with self.lock:
+            self.data[kind] = (self.data.get(kind, (0, None))[0] + 1, payload)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.data)
+
+
+def poll(state, sampler, demo):
+    def link_loop():
+        period = 1 / sampler.rate
+        while True:
+            t = time.time()
+            got = sampler.link()
+            state.put("link", {"t": t, **(got or {"rssi": None})})
+            time.sleep(max(0.0, period - (time.time() - t)))
+
+    def slow_loop():
+        me = "192.168.1.7" if demo else local_ip()
+        while True:
+            aps = sorted(sampler.scan(), key=lambda a: -a["rssi"])[:24]
+            state.put("scan", {"aps": aps})
+            gw = sampler.gateway()
+            devs = sampler.neighbours()
+            for d in devs:
+                d["role"] = "router" if d["ip"] == gw else ""
+            if me:
+                devs.insert(0, {"ip": me, "mac": "", "role": "this computer"})
+            state.put("lan", {"devices": devs, "gateway": gw})
+            time.sleep(10)
+
+    for fn in (link_loop, slow_loop):
+        threading.Thread(target=fn, daemon=True).start()
+
+
+def make_handler(state, sampler, port):
+    allowed = {"localhost:%d" % port, "127.0.0.1:%d" % port}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Host") not in allowed:  # refuse DNS-rebinding and cross-site callers
+                self.send_error(403)
+                return
+            path = self.path.split("?")[0]
+            if path in ("/", "/index.html"):
+                with open(os.path.join(HERE, "index.html"), "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/api/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                sent = {}
+                try:
+                    self.emit("hello", {"os": sampler.name, "rate": sampler.rate, "host": platform.node()})
+                    while True:
+                        for kind, (seq, payload) in state.snapshot().items():
+                            if sent.get(kind) != seq:
+                                sent[kind] = seq
+                                self.emit(kind, payload)
+                        time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+            else:
+                self.send_error(404)
+
+        def emit(self, kind, payload):
+            self.wfile.write(("event: %s\ndata: %s\n\n" % (kind, json.dumps(payload))).encode())
+            self.wfile.flush()
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Serve this computer's WiFi readings to the wifi-vision page.")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--demo", action="store_true", help="synthetic data instead of the real WiFi card")
+    args = ap.parse_args()
+    system = platform.system()
+    sampler = Demo() if args.demo else Linux() if system == "Linux" else Windows() if system == "Windows" else Mac() if system == "Darwin" else None
+    if sampler is None:
+        raise SystemExit("Unsupported system: " + system)
+    first = sampler.link()
+    print("Source: " + sampler.name)
+    if first and first.get("rssi") is not None:
+        print("Connected: %s at %s dBm" % (first.get("ssid") or "(name hidden)", first["rssi"]))
+    else:
+        print("No WiFi signal reading yet. Is this computer on WiFi (not a cable)? The page will wait.")
+    if isinstance(sampler, Mac) and not sampler.cw:
+        print("Tip: `pip3 install pyobjc-framework-CoreWLAN` gives 5 readings a second instead of one every few seconds.")
+    state = State()
+    poll(state, sampler, args.demo)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, sampler, args.port))
+    server.daemon_threads = True
+    print("Open http://localhost:%d  (Ctrl+C to stop)" % args.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

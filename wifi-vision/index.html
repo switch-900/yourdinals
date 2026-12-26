@@ -65,7 +65,12 @@
   .filebtn input { position: absolute; opacity: 0; width: 1px; height: 1px; }
   .hint { font-size: 12px; }
   #fileMsg { font-size: 12px; color: var(--signal); }
-  #fileMsg:empty { display: none; }
+  #fileMsg:empty, #liveMsg:empty { display: none; }
+  #liveMsg { color: var(--signal); }
+  code { font: 12px/1.3 var(--font-mono); background: #0a101d; border: 1px solid var(--line); border-radius: 4px; padding: 7px 9px; overflow-x: auto; white-space: nowrap; }
+  #lanList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font: 12px/1.4 var(--font-mono); max-height: 150px; overflow-y: auto; }
+  #lanList li { display: flex; justify-content: space-between; gap: 12px; }
+  #lanList span { color: var(--muted); }
   details summary { cursor: pointer; font: 500 11px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   details ol, details ul { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
   details b { color: var(--ink); font-weight: 500; }
@@ -96,12 +101,12 @@
     <div id="state" data-s="calibrating" role="status">CALIBRATING</div>
   </section>
   <section class="card">
-    <h2>Decoded from CSI only</h2>
+    <h2 id="readTitle">Decoded from CSI only</h2>
     <dl>
-      <dt>Position</dt><dd class="est" id="rPos">–</dd>
-      <dt>Breathing</dt><dd class="est" id="rBpm">–</dd>
-      <dt>Strongest link</dt><dd id="rLink">–</dd>
-      <dt>Packets</dt><dd id="rPkt">–</dd>
+      <dt id="lPos">Position</dt><dd class="est" id="rPos">–</dd>
+      <dt id="lBpm">Breathing</dt><dd class="est" id="rBpm">–</dd>
+      <dt id="lLink">Strongest link</dt><dd id="rLink">–</dd>
+      <dt id="lPkt">Packets</dt><dd id="rPkt">–</dd>
     </dl>
     <div class="truthrow">
       <h2 style="margin-top:14px">Simulator ground truth</h2>
@@ -111,10 +116,14 @@
       </dl>
     </div>
   </section>
+  <section class="card" id="lanCard" hidden>
+    <h2>Devices this computer has talked to</h2>
+    <ul id="lanList"></ul>
+  </section>
   <section class="card">
     <h2 id="scopeTitle">One packet, one link</h2>
     <canvas id="scope" width="544" height="380"></canvas>
-    <div class="legend">
+    <div class="legend" id="legend">
       <span><i style="background:var(--signal)"></i>amplitude</span>
       <span><i style="background:#5b6a85"></i>raw phase</span>
       <span><i style="background:var(--estimate)"></i>cleaned phase</span>
@@ -124,6 +133,15 @@
 </div>
 
 <div class="col" id="right">
+  <section class="card stack" id="liveCard">
+    <h2>Your own WiFi, live</h2>
+    <p class="hint">A web page cannot read the WiFi card. Run the bridge script from this repository on the computer whose WiFi you want to see, then open the address it prints.</p>
+    <code>python3 wifi-vision/bridge.py</code>
+    <code>http://localhost:8765</code>
+    <p id="liveMsg" class="hint" role="status"></p>
+    <button type="button" id="goLive" hidden>Show my WiFi live</button>
+    <button type="button" id="backSimLive" hidden>Back to the simulation</button>
+  </section>
   <section class="card stack" id="simControls">
     <h2>Simulated person</h2>
     <div class="seg">
@@ -138,9 +156,11 @@
   </section>
   <section class="card stack">
     <h2>View</h2>
-    <label for="linkSel" class="hint">Link shown in the waterfall</label>
-    <select id="linkSel"></select>
-    <label class="check"><input type="checkbox" id="showHeat" checked> Tomographic heat map</label>
+    <div class="stack" id="linkPick">
+      <label for="linkSel" class="hint">Link shown in the waterfall</label>
+      <select id="linkSel"></select>
+    </div>
+    <label class="check" id="heatPick"><input type="checkbox" id="showHeat" checked> Tomographic heat map</label>
     <label class="check"><input type="checkbox" id="showWf" checked> Received-signal waterfall</label>
   </section>
   <section class="card stack">
@@ -165,6 +185,7 @@
       <ul>
         <li>No outlines or limbs. 20 MHz of bandwidth resolves distance to about 15 m, so shape comes only from trained neural networks, not from physics. The figure is a position marker.</li>
         <li>Browsers cannot read CSI. Live use needs ESP32 firmware or a patched WiFi card feeding captures to this page.</li>
+        <li>Live mode reads only what an ordinary WiFi card reports: one signal-strength number per network. That shows which networks are in range, roughly how far away, and movement that disturbs your own link. It cannot give direction, position or breathing; the angle each network is drawn at is arbitrary.</li>
         <li>The file replay follows the published capture format but has only been tested on synthetic captures.</li>
       </ul>
       <h3>Methods drawn from</h3>
@@ -337,9 +358,9 @@ class LinkProc {
 const BREATH_F = Array.from({ length: 41 }, (_, i) => 0.1 + i * 0.0125);
 class Sensor {
   /* links: array of [nodeA, nodeB] or null geometry for a single unknown link */
-  constructor(nsub, fs, nLinks, geometry) {
+  constructor(nsub, fs, nLinks, geometry, opts = {}) {
     this.nsub = nsub; this.fs = fs; this.procs = Array.from({ length: nLinks }, () => new LinkProc(nsub, fs));
-    this.calN = Math.round(fs * 3); this.frames = 0; this.calibrating = true;
+    this.calN = opts.calN || Math.round(fs * 3); this.minNoise = opts.minNoise || 0; this.frames = 0; this.calibrating = true;
     this.m = new Float32Array(nLinks); this.s = new Float32Array(nLinks); this.y = new Float32Array(nLinks);
     this.state = 'calibrating'; this.lastMotion = -9; this.stillSince = 0; this.time = 0;
     this.est = { x: 0, z: 0, spread: 1, valid: false }; this.bpm = 0; this.bpmConf = 0; this.strongest = 0;
@@ -363,7 +384,7 @@ class Sensor {
   /* call after every full round of frames */
   tick() {
     this.frames++; this.time = this.frames / this.fs;
-    if (this.calibrating && this.frames >= this.calN) { this.procs.forEach(p => p.finishCal()); this.calibrating = false; this.state = 'empty'; }
+    if (this.calibrating && this.frames >= this.calN) { this.procs.forEach(p => { p.finishCal(); p.noise = Math.max(p.noise, this.minNoise); p.devNoise = Math.max(p.devNoise, this.minNoise); }); this.calibrating = false; this.state = 'empty'; }
   }
   analyze() {
     const L = this.procs.length;
@@ -406,7 +427,7 @@ class Sensor {
   }
   /* once a second while someone is still */
   breathe() {
-    if (this.state !== 'still') return;
+    if (this.state !== 'still' || this.nsub < 8) return;
     const p0 = this.procs[0], N = Math.min(BN, Math.floor((this.time - this.stillSince - 1.5) * p0.fb));
     if (N < 50) { this.bpmConf = 0; return; }
     const spec = new Float64Array(BREATH_F.length);
@@ -500,11 +521,11 @@ heat.position.y = 0.02; scene.add(heat);
 // received-signal waterfall on the back wall
 const wfGroup = new THREE.Group(); wfGroup.position.set(0, 0.5, -ROOM.d / 2 - 0.9); scene.add(wfGroup);
 let wfGeo = null, wfLabel = null, wfText = '';
-function buildWaterfall(nsub) {
+function buildWaterfall(nsub, axis = ['subcarrier frequency →', 'now', '5 s ago']) {
   wfGroup.clear(); wfGeo = new THREE.PlaneGeometry(ROOM.w, 2.8, nsub - 1, WF_ROWS - 1); wfGeo.translate(0, 1.4, 0);
   wfGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nsub * WF_ROWS * 3), 3));
   wfGroup.add(new THREE.Mesh(wfGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })));
-  const ax1 = label('subcarrier frequency →'); ax1.position.set(0, -0.2, 0.2); const ax2 = label('now'); ax2.position.set(-ROOM.w / 2 - 0.4, 0.05, 0.2); const ax3 = label('5 s ago'); ax3.position.set(-ROOM.w / 2 - 0.65, 2.75, 0.2);
+  const ax1 = label(axis[0]); ax1.position.set(0, -0.2, 0.2); const ax2 = label(axis[1]); ax2.position.set(-ROOM.w / 2 - 0.4, 0.05, 0.2); const ax3 = label(axis[2]); ax3.position.set(-ROOM.w / 2 - 0.65, 2.75, 0.2);
   wfGroup.add(ax1, ax2, ax3); wfText = '';
 }
 function setWfLabel(text) { if (text === wfText) return; wfText = text; if (wfLabel) { wfGroup.remove(wfLabel); wfLabel.material.map.dispose(); } wfLabel = label(text, '#dfe7f5', 0.3); wfLabel.position.set(0, 3.15, 0.2); wfGroup.add(wfLabel); }
@@ -530,17 +551,137 @@ const linkSel = $('linkSel');
 function fillLinkSel(names) { linkSel.innerHTML = ''; if (names.length > 1) linkSel.add(new Option('Auto: most disturbed link', '-1')); names.forEach((n, i) => linkSel.add(new Option(n, String(i)))); selLink = names.length > 1 ? -1 : 0; }
 let linkNames = [];
 function startSim() {
-  source = 'sim'; sim = new Sim(); simKs = sim.k; sensor = new Sensor(52, 50, sim.links.length, sim.links);
+  leaveLive(); source = 'sim'; sim = new Sim(); simKs = sim.k; sensor = new Sensor(52, 50, sim.links.length, sim.links);
   buildRig(NODES, sim.links); buildWaterfall(52); linkNames = sim.links.map(([a, b]) => `N${a + 1} – N${b + 1}`); fillLinkSel(linkNames);
   $('source').textContent = 'Simulated room, 6 ESP32 nodes, 15 links, 2.4 GHz channel 6.';
   $('simControls').hidden = false; $('backSim').hidden = true; heat.visible = $('showHeat').checked; trailN = 0;
   document.querySelectorAll('[data-scn]').forEach(b => b.setAttribute('aria-pressed', b.dataset.scn === 'auto'));
 }
 function startReplay(cap, name) {
-  source = 'file'; replay = { ...cap, i: 0 }; simKs = null; sensor = new Sensor(cap.nsub, cap.fs, 1, null);
+  leaveLive(); source = 'file'; replay = { ...cap, i: 0 }; simKs = null; sensor = new Sensor(cap.nsub, cap.fs, 1, null);
   buildRig([[-2, 0], [2, 0]], [[0, 1]]); buildWaterfall(cap.nsub); linkNames = ['Captured link']; fillLinkSel(linkNames);
   $('source').textContent = `${name}: ${cap.frames.length} packets, ${cap.nsub} subcarriers, ${cap.fs.toFixed(0)} packets/s${cap.timed ? '' : ' (assumed)'}. Baseline is the first 3 s.`;
   $('simControls').hidden = true; $('backSim').hidden = false; heat.visible = false; document.body.classList.remove('truth'); trailN = 0;
+}
+
+/* ───────────────────────── live bridge: this computer's own WiFi ─────────────────────────
+   bridge.py streams what the OS reports: signal strength (RSSI) of the connected network a few
+   times a second, the networks in range, and the ARP table. No CSI, so no position or breathing. */
+const SPEC_N = 64, liveGroup = new THREE.Group(); scene.add(liveGroup);
+let live = null, liveEs = null;
+function disposeGroup(g) { g.traverse(o => { o.geometry?.dispose(); if (o.material) { o.material.map?.dispose(); o.material.dispose(); } }); g.clear(); }
+const estDist = (rssi, freq) => clamp(10 ** (((freq > 3000 ? -47 : -40) - rssi) / 30), 0.5, 80);   // log-distance path loss, indoor exponent 3
+const sceneR = d => 2.2 * Math.log2(1 + d / 2);                                                    // compress metres so far networks stay in view
+const hashAngle = s => { let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0) / 4294967296 * 6.2831853; };
+const specCol = f => f < 3000 ? (f - 2400) / 84 * 31 : 32 + clamp((f - 5150) / 700, 0, 1) * 31;
+const chanOf = f => f === 2484 ? 14 : f < 3000 ? Math.round((f - 2407) / 5) : Math.round((f - 5000) / 5);
+const fmtM = d => (d < 10 ? d.toFixed(1) : Math.round(d)) + ' m';
+const READ_LABELS = { csi: ['Decoded from CSI only', 'Position', 'Breathing', 'Strongest link', 'Packets'], live: ["Read from this computer's WiFi card", 'Connected to', 'Signal', 'Networks in range', 'Readings'] };
+function frame(isLive) {                                     // live view spans tens of metres, the simulated room only eight
+  const k = camera.aspect < 1 ? 1.9 : 1;
+  if (isLive) { camera.position.set(0, 9.5 * k, 13.5 * k); controls.target.set(0, 0.6, -1.5); wfGroup.position.set(0, 0.5, -10.5); wfGroup.scale.setScalar(1.7); controls.maxDistance = 45; scene.fog.near = 30; scene.fog.far = 75; }
+  else { camera.position.set(5.5 * k, 6 * k, 8.2 * k); controls.target.set(0, 0.8, -0.6); wfGroup.position.set(0, 0.5, -ROOM.d / 2 - 0.9); wfGroup.scale.setScalar(1); controls.maxDistance = 24; scene.fog.near = 16; scene.fog.far = 34; }
+}
+function setMode(isLive) {
+  const L = READ_LABELS[isLive ? 'live' : 'csi']; ['readTitle', 'lPos', 'lBpm', 'lLink', 'lPkt'].forEach((id, i) => $(id).textContent = L[i]);
+  $('lanCard').hidden = !isLive; $('legend').hidden = isLive; $('linkPick').hidden = $('heatPick').hidden = isLive; $('backSimLive').hidden = !isLive;
+  roomBox.visible = !isLive; if (isLive) heat.visible = estFig.visible = truFig.visible = trail.visible = false;
+}
+function leaveLive() { if (live) { disposeGroup(liveGroup); live = null; frame(false); } setMode(false); $('goLive').hidden = !liveEs; }
+function startLive(hello) {
+  const fs = clamp(hello.rate || 1, 0.2, 20);
+  source = 'live'; simKs = null; rig.clear(); linkLines = null; zone = null; disposeGroup(liveGroup);
+  sensor = new Sensor(1, fs, 1, null, { calN: Math.max(12, Math.round(fs * 6)), minNoise: 0.06 });
+  live = { hello, fs, link: null, aps: [], lan: [], rssi: [], score: [], rowT: 0, linkLine: null, zone: null, spec: { n: SPEC_N, wf: new Float32Array(WF_ROWS * SPEC_N), wp: 0, wfDirty: true } };
+  if (startLive.lastScan) live.aps = startLive.lastScan;
+  buildWaterfall(SPEC_N, ['2.4 GHz band   |   5 GHz band', 'now', '1 min ago']); linkNames = ['WiFi link'];
+  $('source').textContent = `Live from this computer, read through ${hello.os}.` + (fs < 2 ? ' Readings arrive too slowly on this system to see movement.' : '');
+  $('simControls').hidden = true; $('backSim').hidden = true; $('goLive').hidden = true; document.body.classList.remove('truth'); setMode(true); frame(true); rebuildLive();
+}
+function liveAps() {                                          // scan list with the connected network marked and kept fresh
+  const l = live.link, aps = live.aps.map(a => ({ ...a }));
+  if (l && l.rssi != null) {
+    let c = aps.find(a => a.bssid === l.bssid) || (!l.bssid && aps.find(a => a.ssid === l.ssid));
+    if (!c) { c = { bssid: l.bssid || 'link', ssid: l.ssid || '', freq: l.freq || 2437 }; aps.unshift(c); }
+    c.rssi = l.rssi; c.connected = true;
+  }
+  return aps;
+}
+function rebuildLive() {
+  disposeGroup(liveGroup); live.linkLine = live.zone = null;
+  const you = new THREE.Mesh(new THREE.OctahedronGeometry(0.16), new THREE.MeshBasicMaterial({ color: COL.est })); you.position.y = 1;
+  const yl = label('this computer', '#46d9e6', 0.3); yl.position.y = 1.45; liveGroup.add(you, yl);
+  for (const a of liveAps()) {
+    const d = estDist(a.rssi, a.freq), r = sceneR(d), th = hashAngle(a.bssid), x = r * Math.cos(th), z = r * Math.sin(th), col = a.connected ? 0xf2a33a : 0x5b7bb0;
+    const pts = []; for (let i = 0; i <= 72; i++) pts.push(new THREE.Vector3(r * Math.cos(i / 72 * 6.2831853), 0.02, r * Math.sin(i / 72 * 6.2831853)));
+    liveGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: a.connected ? 0.7 : 0.3 })));   // true position is somewhere on this circle
+    const h = 0.6 + 1.6 * clamp((a.rssi + 95) / 60, 0, 1);    // taller = stronger
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, h), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.6 })); pole.position.set(x, h / 2, z);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(a.connected ? 0.14 : 0.09, 16, 10), new THREE.MeshBasicMaterial({ color: col })); head.position.set(x, h, z);
+    const t = label(`${a.ssid || 'hidden network'} · ${Math.round(a.rssi)} dBm · ~${fmtM(d)}`, a.connected ? '#f2a33a' : '#8493ad', a.connected ? 0.42 : 0.34); t.position.set(x, h + 0.32, z);
+    liveGroup.add(pole, head, t);
+    if (a.connected) {
+      live.linkLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 1, 0), new THREE.Vector3(x, h, z)]), new THREE.LineBasicMaterial({ color: col }));
+      live.zone = new THREE.Mesh(new THREE.SphereGeometry(1, 28, 14), new THREE.MeshBasicMaterial({ color: COL.signal, wireframe: true, transparent: true, opacity: 0.05, blending: THREE.AdditiveBlending, depthWrite: false }));
+      live.zone.position.set(x / 2, (1 + h) / 2, z / 2); live.zone.rotation.y = -th; live.zone.scale.set(r / 2, 0.35, 0.35); liveGroup.add(live.linkLine, live.zone);
+    }
+  }
+}
+function liveLink(d) {
+  if (source !== 'live') return; const had = live.link && live.link.rssi != null; live.link = d; if (d.rssi == null) return;
+  live.rssi.push(d.rssi); if (live.rssi.length > 300) live.rssi.shift();
+  reB[0] = 10 ** ((d.rssi + 60) / 20); imB[0] = 0; sensor.push(0, reB, imB); sensor.tick(); sensor.analyze();   // dB to linear amplitude, then the same detector as CSI
+  live.score.push(sensor.M || 0); if (live.score.length > 300) live.score.shift();
+  if (!had) rebuildLive();
+}
+function liveLan(d) {
+  if (source !== 'live') return; live.lan = d.devices || [];
+  $('lanList').replaceChildren(...live.lan.map(v => { const li = document.createElement('li'), a = document.createElement('b'), b = document.createElement('span'); a.textContent = v.ip; a.style.fontWeight = '400'; b.textContent = v.role || (v.mac ? v.mac.slice(0, 8) + ':…' : ''); li.append(a, b); return li; }));
+}
+function drawLive(now) {
+  if (now - live.rowT > 1000) {                               // one spectrum row a second: each network is a 20 MHz bump at its channel
+    live.rowT = now; const sp = live.spec, row = sp.wp * SPEC_N; sp.wf.fill(0.06, row, row + SPEC_N);
+    for (const a of liveAps()) {
+      const c = specCol(a.freq), hw = a.freq < 3000 ? 3.8 : 1.3, lvl = 1.7 * clamp((a.rssi + 95) / 60, 0.05, 1);
+      for (let k = Math.max(0, Math.floor(c - hw)); k <= Math.min(SPEC_N - 1, Math.ceil(c + hw)); k++) sp.wf[row + k] = Math.max(sp.wf[row + k], lvl * Math.max(0, 1 - ((k - c) / hw) ** 2));
+    }
+    sp.wp = (sp.wp + 1) % WF_ROWS; sp.wfDirty = true;
+  }
+  paintWaterfall(live.spec, 'live', 'what this computer hears · every network in range, by frequency');
+  const moving = sensor.state === 'motion', v = clamp(sensor.y[0] / 0.4, 0, 1);
+  if (live.linkLine) live.linkLine.material.color.copy(ramp(moving ? 1 : 0.5 + 0.3 * v));
+  if (live.zone) live.zone.material.opacity = moving ? 0.35 + 0.15 * Math.sin(now / 120) : 0.04 + 0.2 * v;
+}
+const LIVE_TEXT = { calibrating: 'LEARNING THE QUIET LEVEL, KEEP STILL', empty: 'LINK QUIET', still: 'SIGNAL LEVEL SHIFTED', motion: 'MOVEMENT ON THE LINK' };
+function drawLiveHud() {
+  const st = $('state'), l = live.link, ok = l && l.rssi != null;
+  st.dataset.s = ok ? sensor.state : 'calibrating'; st.textContent = !ok ? 'NO WIFI SIGNAL READING YET' : live.fs < 2 && sensor.state !== 'calibrating' ? 'CONNECTED, TOO SLOW FOR MOVEMENT' : LIVE_TEXT[sensor.state];
+  $('rPos').textContent = ok ? (l.ssid || 'name hidden by the system') : '–';
+  $('rBpm').textContent = ok ? `${Math.round(l.rssi)} dBm${l.freq ? ' · ch ' + chanOf(l.freq) + ' · ~' + fmtM(estDist(l.rssi, l.freq)) : ''}` : '–';
+  $('rLink').textContent = live.aps.length || '–';
+  $('rPkt').textContent = live.fs >= 1 ? live.fs.toFixed(0) + ' /s' : 'one every ' + Math.round(1 / live.fs) + ' s';
+}
+function drawLiveScope() {
+  const W = scope.width, H = scope.height; sg.clearRect(0, 0, W, H); sg.font = '20px "IBM Plex Mono", monospace';
+  sg.strokeStyle = '#223049'; sg.lineWidth = 1; for (const y of [8, 128, 248]) sg.strokeRect(4.5, y + 0.5, W - 9, 110); sg.lineWidth = 2;
+  const trace = (y0, vals, lo, hi, color) => { if (vals.length < 2) return; sg.strokeStyle = color; sg.beginPath(); vals.forEach((v, i) => { const x = 8 + i * (W - 16) / 299, y = y0 + 98 - (clamp(v, lo, hi) - lo) / (hi - lo) * 98; i ? sg.lineTo(x, y) : sg.moveTo(x, y); }); sg.stroke(); };
+  trace(14, live.rssi, -95, -25, '#f2a33a'); trace(134, live.score, 0, 12, '#46d9e6');
+  sg.strokeStyle = '#5b6a85'; sg.setLineDash([6, 6]); sg.beginPath(); const ty = 134 + 98 - Sensor.M_THR / 12 * 98; sg.moveTo(8, ty); sg.lineTo(W - 8, ty); sg.stroke(); sg.setLineDash([]);
+  const aps = liveAps().sort((a, b) => a.freq - b.freq), bw = (W - 24) / Math.max(aps.length, 8);
+  aps.forEach((a, i) => { const h = 74 * clamp((a.rssi + 95) / 60, 0.03, 1); sg.fillStyle = a.connected ? '#f2a33a' : '#c7d2e6'; sg.fillRect(12 + i * bw, 352 - h, bw - 4, h + 1); });
+  sg.fillStyle = '#8493ad'; sg.fillText(`signal, dBm (last ${Math.round(live.rssi.length / live.fs)} s)`, 12, 30); sg.fillText('movement score, dashed = trigger', 12, 150); sg.fillText('networks by channel, low to high', 12, 270);
+  $('scopeTitle').textContent = 'Signal from ' + (live.link?.ssid || 'your access point');
+}
+function connectLive() {
+  if (!/^(localhost|127\.0\.0\.1)$/.test(location.hostname) || location.protocol !== 'http:') { $('liveMsg').textContent = 'Not live: this copy of the page was not opened from the bridge.'; return; }
+  liveEs = new EventSource('/api/stream'); let wanted = true, hello = null;
+  liveEs.addEventListener('hello', e => { hello = JSON.parse(e.data); $('liveMsg').textContent = 'Connected to the bridge on this computer.'; if (wanted) startLive(hello); });
+  liveEs.addEventListener('link', e => liveLink(JSON.parse(e.data)));
+  liveEs.addEventListener('scan', e => { startLive.lastScan = JSON.parse(e.data).aps || []; if (source === 'live') { live.aps = startLive.lastScan; rebuildLive(); } });
+  liveEs.addEventListener('lan', e => liveLan(JSON.parse(e.data)));
+  liveEs.onerror = () => { $('liveMsg').textContent = hello ? 'Lost the bridge. Is bridge.py still running? Retrying.' : 'No bridge answered on this address.'; };
+  $('backSimLive').addEventListener('click', () => { wanted = false; startSim(); });
+  $('goLive').addEventListener('click', () => { wanted = true; if (hello) startLive(hello); });
 }
 
 /* ───────────────────────── UI wiring ───────────────────────── */
@@ -568,7 +709,17 @@ renderer.domElement.addEventListener('pointerup', e => {
 });
 
 /* ───────────────────────── drawing the decoded state ───────────────────────── */
+function paintWaterfall(pr, key, text) {
+  if (!wfGroup.visible || !(pr.wfDirty || paintWaterfall.last !== key)) return;
+  const n = pr.n, pos = wfGeo.attributes.position, col = wfGeo.attributes.color;
+  for (let r = 0; r < WF_ROWS; r++) {                         // geometry row 0 is the top edge = oldest
+    const src = ((pr.wp + r) % WF_ROWS) * n, dst = r * n;
+    for (let k = 0; k < n; k++) { const v = pr.wf[src + k]; pos.setZ(dst + k, v * 0.35); const c = ramp(v / 1.7); col.setXYZ(dst + k, c.r, c.g, c.b); }
+  }
+  pos.needsUpdate = col.needsUpdate = true; pr.wfDirty = false; paintWaterfall.last = key; setWfLabel(text);
+}
 function drawScene(now) {
+  if (source === 'live') return drawLive(now);
   const L = sensor.procs.length, shown = selLink >= 0 ? selLink : sensor.strongest;
   // links: brightness = disturbance
   let ymax = 1e-6; for (let l = 0; l < L; l++) ymax = Math.max(ymax, sensor.y[l]);
@@ -582,17 +733,7 @@ function drawScene(now) {
     for (let p = 0; p < GX * GZ; p++) { const v = sensor.img[p]; pos.setY(p, v * 0.9); const c = ramp(v); col.setXYZ(p, c.r * v, c.g * v, c.b * v); }
     pos.needsUpdate = col.needsUpdate = true;
   }
-  // waterfall
-  const pr = sensor.procs[shown];
-  if (wfGroup.visible && (pr.wfDirty || drawScene.last !== shown)) {
-    const n = pr.n, pos = wfGeo.attributes.position, col = wfGeo.attributes.color;
-    for (let r = 0; r < WF_ROWS; r++) {                       // geometry row 0 is the top edge = oldest
-      const src = ((pr.wp + r) % WF_ROWS) * n, dst = r * n;
-      for (let k = 0; k < n; k++) { const v = pr.wf[src + k]; pos.setZ(dst + k, v * 0.35); const c = ramp(v / 1.7); col.setXYZ(dst + k, c.r, c.g, c.b); }
-    }
-    pos.needsUpdate = col.needsUpdate = true; pr.wfDirty = false; drawScene.last = shown;
-    setWfLabel(`received CSI amplitude · ${linkNames[shown]} · ${n} subcarriers`);
-  }
+  paintWaterfall(sensor.procs[shown], shown, `received CSI amplitude · ${linkNames[shown]} · ${sensor.nsub} subcarriers`);
   // estimate
   const e = sensor.est, showEst = !!sensor.geo && e.valid && sensor.state !== 'empty' && sensor.state !== 'calibrating';
   estFig.visible = showEst;
@@ -612,6 +753,7 @@ function drawScene(now) {
 
 const scope = $('scope'), sg = scope.getContext('2d');
 function drawScope() {
+  if (source === 'live') return drawLiveScope();
   const W = scope.width, H = scope.height, shown = selLink >= 0 ? selLink : sensor.strongest, pr = sensor.procs[shown], n = pr.n;
   sg.clearRect(0, 0, W, H); sg.lineWidth = 2; sg.font = '20px "IBM Plex Mono", monospace';
   const plot = (y0, h, vals, lo, hi, color, dots) => { sg.strokeStyle = sg.fillStyle = color; sg.beginPath(); for (let k = 0; k < n; k++) { const x = 8 + k * (W - 16) / (n - 1), y = y0 + h - (clamp(vals[k], lo, hi) - lo) / (hi - lo) * h; if (dots) sg.fillRect(x - 2, y - 2, 4, 4); else k ? sg.lineTo(x, y) : sg.moveTo(x, y); } if (!dots) sg.stroke(); };
@@ -630,6 +772,7 @@ function drawScope() {
 
 const STATE_TEXT = { calibrating: 'CALIBRATING ON EMPTY ROOM', empty: 'ROOM EMPTY', still: 'PERSON PRESENT, STILL', motion: 'PERSON MOVING' };
 function drawHud() {
+  if (source === 'live') return drawLiveHud();
   const st = $('state'); st.dataset.s = sensor.state; st.textContent = STATE_TEXT[sensor.state];
   const e = sensor.est, has = sensor.geo && e.valid && (sensor.state === 'still' || sensor.state === 'motion');
   $('rPos').textContent = !sensor.geo ? 'needs 3+ links' : has ? `x ${e.x.toFixed(1)}  z ${e.z.toFixed(1)}  ±${e.spread.toFixed(1)} m` : '–';
@@ -647,6 +790,7 @@ function drawHud() {
 const reB = new Float32Array(256), imB = new Float32Array(256);
 let last = performance.now(), acc = 0, round = 0, hudT = 0, breathT = 0;
 function pump(dt) {
+  if (source === 'live') { acc = 0; return; }             // live samples arrive from the bridge, not from a clock
   acc += Math.min(dt, 0.1); const step = 1 / sensor.fs, every = Math.max(1, Math.round(sensor.fs / 10));
   while (acc >= step) {
     acc -= step;
@@ -666,7 +810,7 @@ function loop(now) {
   if (now - hudT > 120) { drawHud(); drawScope(); hudT = now; }
   controls.update(); renderer.render(scene, camera); requestAnimationFrame(loop);
 }
-startSim(); resize(); if (camera.aspect < 1) camera.position.multiplyScalar(1.9);
+startSim(); resize(); connectLive(); frame(false);
 window.__wifi = { get sensor() { return sensor; }, get sim() { return sim; }, pump, parseCsiCsv, startReplay };
 requestAnimationFrame(loop);
 </script>
