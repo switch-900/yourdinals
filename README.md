@@ -46,3 +46,21 @@ Termux:API (`pkg install python termux-api`, and grant location permission).
 iPhones and iPads can view but cannot be the reading device: iOS gives no app
 or browser access to these readings.
 
+### Running on an Android phone with Termux
+
+1. Install **Termux** and **Termux:API** from F-Droid (both from the same
+   source; the Play Store builds do not work together).
+2. In Android settings, give Termux:API the Location permission ("Allow all the
+   time") and switch Location on. Android hides WiFi readings without it.
+3. In Termux:
+
+       pkg install -y python termux-api git
+       git clone -b ccr-caaaa553-97qlzs https://github.com/switch-900/yourdinals
+       python yourdinals/wifi-vision/bridge.py
+
+4. Open `http://localhost:8765` in the phone's browser.
+
+If it reports no reading, run `python yourdinals/wifi-vision/bridge.py --diagnose`
+to see what the Termux commands return. Android does not let apps read the
+device table, so the list of other devices on the network is not shown.
+

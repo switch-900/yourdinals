@@ -187,10 +187,19 @@ def parse_system_profiler(text):
 
 def parse_termux(conn_text, scan_text):
     """termux-wifi-connectioninfo and termux-wifi-scaninfo (Android, Termux:API)  ->  (link, aps)"""
-    def net(d):
+    def pick(d, *keys):
+        for k in keys:
+            if d.get(k) not in (None, ""):
+                return d[k]
+        raise KeyError(keys[0])
+
+    def net(d):                                          # key names differ between Termux:API versions, so accept the variants
         try:
-            return {"ssid": (d.get("ssid") or "").replace("<unknown ssid>", ""), "bssid": norm_mac(d["bssid"]),
-                    "rssi": float(d["rssi"]), "freq": int(d["frequency_mhz"])}
+            ssid = str(d.get("ssid") or "").replace("<unknown ssid>", "").strip('"')
+            bssid = d.get("bssid")
+            return {"ssid": ssid, "bssid": norm_mac(bssid) if bssid and re.fullmatch(MAC_RE, bssid) else "name:" + ssid,
+                    "rssi": float(pick(d, "rssi", "level", "signal")),
+                    "freq": int(float(pick(d, "frequency_mhz", "frequency", "center_frequency_mhz", "freq")))}
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
     try:
@@ -261,18 +270,26 @@ class Termux:
     """Android phone or tablet: install Termux and Termux:API, then `pkg install python termux-api`."""
     name, rate = "Android (Termux:API)", 1.0
 
+    def __init__(self):
+        self.raw = ""
+        t = time.time()                                  # each reading goes through the Termux:API app; time it to learn the real rate
+        for _ in range(3):
+            self.link()
+        self.rate = round(min(4.0, max(0.2, 3 / max(0.01, time.time() - t))), 2)
+        run(["termux-wake-lock"], timeout=5)             # keep reading while the browser is in front
+
     def link(self):
-        return parse_termux(run(["termux-wifi-connectioninfo"]), "[]")[0]
+        self.raw = run(["termux-wifi-connectioninfo"])
+        return parse_termux(self.raw, "[]")[0]
 
     def scan(self):
         return parse_termux("{}", run(["termux-wifi-scaninfo"], timeout=20))[1]
 
     def gateway(self):
-        m = re.search(r"default via (\S+)", run(["ip", "route", "show", "table", "all"]))
-        return m.group(1) if m else None
+        return None                                      # Android 11+ blocks the routing and ARP tables for ordinary apps
 
     def neighbours(self):
-        return parse_arp(run(["ip", "neigh"]))
+        return []
 
 
 class Windows:
@@ -471,6 +488,7 @@ def main():
     ap = argparse.ArgumentParser(description="Serve this computer's WiFi readings to the wifi-vision page.")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--lan", action="store_true", help="let other devices on this network open the page (default: this computer only)")
+    ap.add_argument("--diagnose", action="store_true", help="print what the WiFi commands return, then exit")
     ap.add_argument("--demo", action="store_true", help="synthetic data instead of the real WiFi card")
     args = ap.parse_args()
     system = platform.system()
@@ -479,6 +497,23 @@ def main():
         raise SystemExit("Unsupported system: " + system)
     first = sampler.link()
     print("Source: " + sampler.name)
+    if args.diagnose:
+        aps = sampler.scan()
+        print("Reading rate: %s per second" % sampler.rate)
+        print("Connected network parsed as:", first)
+        print("Networks in range parsed: %d" % len(aps), aps[:3])
+        if isinstance(sampler, Termux):
+            print("Raw termux-wifi-connectioninfo output (contains your network name and IP):")
+            print(sampler.raw.strip() or "(nothing came back)")
+            print("Raw termux-wifi-scaninfo output, first 600 characters:")
+            print(run(["termux-wifi-scaninfo"], timeout=20).strip()[:600] or "(nothing came back)")
+        return
+    if isinstance(sampler, Termux) and not (first and first.get("rssi") is not None):
+        print("Termux gave no WiFi reading. Check, in this order:")
+        print("  1. The Termux:API app is installed from the same place as Termux (F-Droid or GitHub, not mixed with Play Store).")
+        print("  2. Android Settings > Apps > Termux:API > Permissions > Location is set to Allow all the time, and Location is switched on.")
+        print("  3. The phone is connected to WiFi.")
+        print("  Run again with --diagnose to see what the commands return.")
     if first and first.get("rssi") is not None:
         print("Connected: %s at %s dBm" % (first.get("ssid") or "(name hidden)", first["rssi"]))
     else:
@@ -489,7 +524,10 @@ def main():
     poll(state, sampler, args.demo)
     ip = local_ip() if args.lan else None
     names = [h for h in (ip, socket.gethostname(), socket.gethostname() + ".local") if h] if args.lan else []
-    server = ThreadingHTTPServer(("0.0.0.0" if args.lan else "127.0.0.1", args.port), make_handler(state, sampler, args.port, names))
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0" if args.lan else "127.0.0.1", args.port), make_handler(state, sampler, args.port, names))
+    except OSError as e:
+        raise SystemExit("Could not open port %d (%s). Is the bridge already running? Try --port 8766." % (args.port, e.strerror))
     server.daemon_threads = True
     print("Open http://localhost:%d  (Ctrl+C to stop)" % args.port)
     if args.lan:
@@ -499,6 +537,9 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if isinstance(sampler, Termux):
+            run(["termux-wake-unlock"], timeout=5)
 
 
 if __name__ == "__main__":

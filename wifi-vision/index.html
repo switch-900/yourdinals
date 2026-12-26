@@ -574,7 +574,7 @@ const sceneR = d => 2.2 * Math.log2(1 + d / 2);                                 
 const hashAngle = s => { let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0) / 4294967296 * 6.2831853; };
 const specCol = f => f < 3000 ? (f - 2400) / 84 * 31 : 32 + clamp((f - 5150) / 700, 0, 1) * 31;
 const chanOf = f => f === 2484 ? 14 : f < 3000 ? Math.round((f - 2407) / 5) : Math.round((f - 5000) / 5);
-const isLocal = /^(localhost|127\.0\.0\.1)$/.test(location.hostname), nodeName = h => isLocal ? 'this computer' : (h.host || location.hostname);
+const isLocal = /^(localhost|127\.0\.0\.1)$/.test(location.hostname), nodeName = h => isLocal ? 'this device' : (h.host || location.hostname);
 const fmtM = d => (d < 10 ? d.toFixed(1) : Math.round(d)) + ' m';
 const READ_LABELS = { csi: ['Decoded from CSI only', 'Position', 'Breathing', 'Strongest link', 'Packets'], live: ['Read from the WiFi card', 'Connected to', 'Signal', 'Networks in range', 'Readings'] };
 function frame(isLive) {                                     // live view spans tens of metres, the simulated room only eight
@@ -635,7 +635,7 @@ function liveLink(d) {
   if (!had) rebuildLive();
 }
 function liveLan(d) {
-  if (source !== 'live') return; live.lan = d.devices || [];
+  if (source !== 'live') return; live.lan = d.devices || []; $('lanCard').hidden = live.lan.length < 2;   // Android hides the device table from apps
   $('lanList').replaceChildren(...live.lan.map(v => { const li = document.createElement('li'), a = document.createElement('b'), b = document.createElement('span'); a.textContent = v.ip; a.style.fontWeight = '400'; b.textContent = v.role || (v.mac ? v.mac.slice(0, 8) + ':…' : ''); li.append(a, b); return li; }));
 }
 function drawLive(now) {
