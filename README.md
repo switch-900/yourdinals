@@ -64,3 +64,20 @@ If it reports no reading, run `python yourdinals/wifi-vision/bridge.py --diagnos
 to see what the Termux commands return. Android does not let apps read the
 device table, so the list of other devices on the network is not shown.
 
+### A real room map from ESP32 nodes
+
+The phone and simulation aside, the only way to get the simulation's live
+room/person map from real radio is a few ESP32 boards running CSI firmware.
+
+1. Flash `wifi-vision/firmware/csi_node.ino` onto 1-6 ESP32 / ESP32-S3 / C3 / C6
+   dev boards (see `wifi-vision/firmware/README.md`). One board gives motion and
+   breathing on a single link; three or more give the room map.
+2. Run `python3 wifi-vision/bridge.py --lan`. It listens for the nodes on UDP
+   9999 and keeps them transmitting.
+3. Open the page from the bridge. When nodes appear it switches to the node map;
+   drag each node and the router marker onto the floor where they really sit.
+
+To develop or demo the node path without hardware, run the bridge and then
+`python3 wifi-vision/test/sim_nodes.py`, which emits the same UDP packets a real
+node sends, with a person walking a circle.
+

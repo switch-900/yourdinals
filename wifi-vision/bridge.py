@@ -15,6 +15,7 @@ Linux, netsh on Windows, CoreWLAN or system_profiler on macOS, the Termux:API
 WiFi commands on Android, and arp / ip neigh.
 """
 import argparse
+import base64
 import json
 import math
 import os
@@ -427,6 +428,105 @@ class State:
             return dict(self.data)
 
 
+NODE_RX_PORT = 3333                                  # the port each ESP32 node listens on for keepalives
+
+
+class CsiHub:
+    """Receives CSI frames from ESP32 nodes over UDP, and keeps them transmitting.
+
+    Node -> bridge packets:
+        0xC5, node_id, seq_lo, seq_hi, rssi(int8), channel, len_lo, len_hi, <len int8 CSI bytes>
+        0xBE, node_id                                   (a liveness beat, so we learn the node's IP)
+    Bridge -> node: a one-byte keepalive; the node receiving it is what makes the next CSI reading happen.
+    """
+
+    def __init__(self, port):
+        self.port = port
+        self.lock = threading.Lock()
+        self.nodes = {}                                  # id -> dict(ip, last, rssi, channel, nsub, rate, pending[list[bytes]])
+        self.sock = None
+
+    def start(self, state):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", self.port))
+        except OSError as e:
+            print("Could not open CSI port %d (%s). ESP32 nodes will not be received." % (self.port, e.strerror))
+            return
+        self.sock = s
+        for fn in (self._recv, self._keepalive, lambda: self._emit(state)):
+            threading.Thread(target=fn, daemon=True).start()
+
+    def _node(self, nid, ip):
+        nd = self.nodes.get(nid)
+        if nd is None:
+            nd = self.nodes[nid] = {"ip": ip, "last": time.time(), "rssi": None, "channel": 0, "nsub": 0, "rate": 0.0, "pending": []}
+            print("CSI node %d joined from %s" % (nid, ip))
+        nd["ip"] = ip
+        nd["last"] = time.time()
+        return nd
+
+    def _recv(self):
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(2048)
+            except OSError:
+                return
+            if len(data) < 2:
+                continue
+            tag, nid = data[0], data[1]
+            with self.lock:
+                if tag == 0xBE:                          # liveness beat
+                    self._node(nid, addr[0])
+                    continue
+                if tag != 0xC5 or len(data) < 8:
+                    continue
+                ln = data[6] | (data[7] << 8)
+                buf = data[8:8 + ln]
+                if len(buf) < ln or ln < 8 or ln % 2:
+                    continue
+                nd = self._node(nid, addr[0])
+                nd["rssi"] = data[4] - 256 if data[4] > 127 else data[4]
+                nd["channel"] = data[5]
+                nd["nsub"] = ln // 2
+                nd["pending"].append(bytes(buf))
+
+    def _keepalive(self):
+        while True:
+            with self.lock:
+                ips = [nd["ip"] for nd in self.nodes.values()]
+            for ip in ips:
+                try:
+                    self.sock.sendto(b"K", (ip, NODE_RX_PORT))
+                except OSError:
+                    pass
+            time.sleep(1 / 30.0)
+
+    def _emit(self, state):
+        while True:
+            time.sleep(0.1)
+            reg, payload = [], {"nsub": 0, "fs": 0.0, "order": [], "nodes": {}}
+            with self.lock:
+                now = time.time()
+                for nid in [k for k, v in self.nodes.items() if now - v["last"] > 5]:
+                    del self.nodes[nid]
+                    print("CSI node %d went quiet" % nid)
+                for nid in sorted(self.nodes):
+                    nd = self.nodes[nid]
+                    frames, nd["pending"] = nd["pending"], []
+                    nd["rate"] = 0.7 * nd["rate"] + 0.3 * (len(frames) * 10)
+                    reg.append({"id": nid, "rssi": nd["rssi"], "channel": nd["channel"], "rate": round(nd["rate"], 1), "ip": nd["ip"].rsplit(".", 1)[-1]})
+                    payload["order"].append(nid)
+                    if frames and nd["nsub"]:
+                        payload["nsub"] = nd["nsub"]
+                        payload["nodes"][str(nid)] = {"rssi": nd["rssi"], "frames": len(frames), "b64": base64.b64encode(b"".join(frames)).decode()}
+                payload["fs"] = round(max((nd["rate"] for nd in self.nodes.values()), default=0.0), 1)
+            state.put("nodes", {"nodes": reg})
+            if payload["nodes"]:
+                state.put("csi", payload)
+
+
 def poll(state, sampler, demo):
     def link_loop():
         period = 1 / sampler.rate
@@ -455,7 +555,7 @@ def poll(state, sampler, demo):
         threading.Thread(target=fn, daemon=True).start()
 
 
-def make_handler(state, sampler, port, lan_hosts=()):
+def make_handler(state, sampler, port, lan_hosts=(), csi_port=0):
     allowed = {"%s:%d" % (h, port) for h in ("localhost", "127.0.0.1", *lan_hosts)}
 
     class Handler(BaseHTTPRequestHandler):
@@ -487,7 +587,7 @@ def make_handler(state, sampler, port, lan_hosts=()):
                 self.close_connection = True
                 sent = {}
                 try:
-                    self.emit("hello", {"os": sampler.name, "rate": sampler.rate, "host": platform.node()})
+                    self.emit("hello", {"os": sampler.name, "rate": sampler.rate, "host": platform.node(), "csi_port": csi_port})
                     while True:
                         for kind, (seq, payload) in state.snapshot().items():
                             if sent.get(kind) != seq:
@@ -512,6 +612,7 @@ def main():
     ap.add_argument("--lan", action="store_true", help="let other devices on this network open the page (default: this computer only)")
     ap.add_argument("--diagnose", action="store_true", help="print what the WiFi commands return, then exit")
     ap.add_argument("--demo", action="store_true", help="synthetic data instead of the real WiFi card")
+    ap.add_argument("--csi-port", type=int, default=9999, help="UDP port the ESP32 CSI nodes send to")
     args = ap.parse_args()
     system = platform.system()
     sampler = Demo() if args.demo else Termux() if shutil.which("termux-wifi-connectioninfo") else Linux() if system == "Linux" else Windows() if system == "Windows" else Mac() if system == "Darwin" else None
@@ -544,14 +645,17 @@ def main():
         print("Tip: `pip3 install pyobjc-framework-CoreWLAN` gives 5 readings a second instead of one every few seconds.")
     state = State()
     poll(state, sampler, args.demo)
+    hub = CsiHub(args.csi_port)
+    hub.start(state)
     ip = local_ip() if args.lan else None
     names = [h for h in (ip, socket.gethostname(), socket.gethostname() + ".local") if h] if args.lan else []
     try:
-        server = ThreadingHTTPServer(("0.0.0.0" if args.lan else "127.0.0.1", args.port), make_handler(state, sampler, args.port, names))
+        server = ThreadingHTTPServer(("0.0.0.0" if args.lan else "127.0.0.1", args.port), make_handler(state, sampler, args.port, names, args.csi_port))
     except OSError as e:
         raise SystemExit("Could not open port %d (%s). Is the bridge already running? Try --port 8766." % (args.port, e.strerror))
     server.daemon_threads = True
     print("Open http://localhost:%d  (Ctrl+C to stop)" % args.port)
+    print("Listening for ESP32 CSI nodes on UDP %d. Flash wifi-vision/firmware/csi_node.ino and point it here." % args.csi_port)
     if args.lan:
         print("Other devices on this network: http://%s:%d" % (ip or socket.gethostname(), args.port))
         print("Anyone on this network can open that address and see the readings. Stop the bridge to end it.")

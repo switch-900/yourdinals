@@ -69,8 +69,9 @@
   #liveMsg { color: var(--signal); }
   code { font: 12px/1.3 var(--font-mono); background: #0a101d; border: 1px solid var(--line); border-radius: 4px; padding: 7px 9px; overflow-x: auto; white-space: nowrap; }
   #lanList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font: 12px/1.4 var(--font-mono); max-height: 150px; overflow-y: auto; }
-  #lanList li { display: flex; justify-content: space-between; gap: 12px; }
-  #lanList span { color: var(--muted); }
+  #lanList li, #csiList li { display: flex; justify-content: space-between; gap: 12px; }
+  #lanList span, #csiList span { color: var(--muted); }
+  #csiList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font: 12px/1.4 var(--font-mono); }
   details summary { cursor: pointer; font: 500 11px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   details ol, details ul { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
   details b { color: var(--ink); font-weight: 500; }
@@ -139,7 +140,14 @@
     <code>python3 wifi-vision/bridge.py --lan</code>
         <p id="liveMsg" class="hint" role="status"></p>
     <button type="button" id="goLive" hidden>Show my WiFi live</button>
+    <button type="button" id="resumeCsi" hidden>Open the CSI node view</button>
     <button type="button" id="backSimLive" hidden>Back to the simulation</button>
+  </section>
+  <section class="card stack" id="csiCard" hidden>
+    <h2>ESP32 CSI nodes</h2>
+    <p class="hint">Drag each node marker and the router onto the floor where it really sits. The map is only as right as the placement. Keep the room empty for the first few seconds while it calibrates, then walk in.</p>
+    <ul id="csiList"></ul>
+    <button type="button" id="recalCsi">Recalibrate on an empty room</button>
   </section>
   <section class="card stack" id="simControls">
     <h2>Simulated person</h2>
@@ -364,20 +372,22 @@ class Sensor {
     this.state = 'calibrating'; this.lastMotion = -9; this.stillSince = 0; this.time = 0;
     this.est = { x: 0, z: 0, spread: 1, valid: false }; this.bpm = 0; this.bpmConf = 0; this.strongest = 0;
     this.img = new Float32Array(GX * GZ); this.geo = null;
-    if (geometry) {                                          // predicted disturbance of every link for a body in every cell
-      const L = nLinks, G = new Float32Array(GX * GZ * L), norm = new Float32Array(GX * GZ);
-      for (let j = 0; j < GZ; j++) for (let i = 0; i < GX; i++) {
-        const x = -ROOM.w / 2 + i * ROOM.w / (GX - 1), z = -ROOM.d / 2 + j * ROOM.d / (GZ - 1), p = j * GX + i; let nn = 0;
-        for (let l = 0; l < L; l++) {
-          const [a, b] = geometry[l], d = Math.hypot(NODES[a][0] - NODES[b][0], NODES[a][1] - NODES[b][1]);
-          const d1 = Math.max(0.35, Math.hypot(NODES[a][0] - x, NODES[a][1] - z)), d2 = Math.max(0.35, Math.hypot(NODES[b][0] - x, NODES[b][1] - z));
-          const g = 0.21 * d / (d1 * d2) + 0.25 * Math.exp(-Math.max(0, d1 + d2 - d) / 0.08);   // bistatic scatter + line-of-sight shadow
-          G[p * L + l] = g; nn += g * g;
-        }
-        norm[p] = Math.sqrt(nn);
+    if (geometry) this.setGeometry(geometry);                // predicted disturbance of every link for a body in every cell
+  }
+  setGeometry(geometry) {
+    const L = this.procs.length, G = new Float32Array(GX * GZ * L), norm = new Float32Array(GX * GZ);
+    for (let j = 0; j < GZ; j++) for (let i = 0; i < GX; i++) {
+      const x = -ROOM.w / 2 + i * ROOM.w / (GX - 1), z = -ROOM.d / 2 + j * ROOM.d / (GZ - 1), p = j * GX + i; let nn = 0;
+      for (let l = 0; l < L; l++) {
+        const e = geometry[l], A = Array.isArray(e[0]) ? e[0] : NODES[e[0]], B = Array.isArray(e[0]) ? e[1] : NODES[e[1]];
+        const d = Math.hypot(A[0] - B[0], A[1] - B[1]);
+        const d1 = Math.max(0.35, Math.hypot(A[0] - x, A[1] - z)), d2 = Math.max(0.35, Math.hypot(B[0] - x, B[1] - z));
+        const g = 0.21 * d / (d1 * d2) + 0.25 * Math.exp(-Math.max(0, d1 + d2 - d) / 0.08);   // bistatic scatter + line-of-sight shadow
+        G[p * L + l] = g; nn += g * g;
       }
-      this.geo = { G, norm };
+      norm[p] = Math.sqrt(nn);
     }
+    this.geo = { G, norm };
   }
   push(l, re, im) { this.procs[l].push(re, im, this.calibrating); }
   /* call after every full round of frames */
@@ -550,14 +560,14 @@ const linkSel = $('linkSel');
 function fillLinkSel(names) { linkSel.innerHTML = ''; if (names.length > 1) linkSel.add(new Option('Auto: most disturbed link', '-1')); names.forEach((n, i) => linkSel.add(new Option(n, String(i)))); selLink = names.length > 1 ? -1 : 0; }
 let linkNames = [];
 function startSim() {
-  leaveLive(); source = 'sim'; sim = new Sim(); simKs = sim.k; sensor = new Sensor(52, 50, sim.links.length, sim.links);
+  leaveLive(); leaveCsi(); source = 'sim'; sim = new Sim(); simKs = sim.k; sensor = new Sensor(52, 50, sim.links.length, sim.links);
   buildRig(NODES, sim.links); buildWaterfall(52); linkNames = sim.links.map(([a, b]) => `N${a + 1} – N${b + 1}`); fillLinkSel(linkNames);
   $('source').textContent = 'Simulated room, 6 ESP32 nodes, 15 links, 2.4 GHz channel 6.';
   $('simControls').hidden = false; $('backSim').hidden = true; heat.visible = $('showHeat').checked; trailN = 0;
   document.querySelectorAll('[data-scn]').forEach(b => b.setAttribute('aria-pressed', b.dataset.scn === 'auto'));
 }
 function startReplay(cap, name) {
-  leaveLive(); source = 'file'; replay = { ...cap, i: 0 }; simKs = null; sensor = new Sensor(cap.nsub, cap.fs, 1, null);
+  leaveLive(); leaveCsi(); source = 'file'; replay = { ...cap, i: 0 }; simKs = null; sensor = new Sensor(cap.nsub, cap.fs, 1, null);
   buildRig([[-2, 0], [2, 0]], [[0, 1]]); buildWaterfall(cap.nsub); linkNames = ['Captured link']; fillLinkSel(linkNames);
   $('source').textContent = `${name}: ${cap.frames.length} packets, ${cap.nsub} subcarriers, ${cap.fs.toFixed(0)} packets/s${cap.timed ? '' : ' (assumed)'}. Baseline is the first 3 s.`;
   $('simControls').hidden = true; $('backSim').hidden = false; heat.visible = false; document.body.classList.remove('truth'); trailN = 0;
@@ -675,20 +685,126 @@ function drawLiveScope() {
 }
 function connectLive() {
   if (location.protocol !== 'http:') { $('liveMsg').textContent = 'Not live: this copy of the page was not opened from the bridge.'; return; }
-  liveEs = new EventSource('/api/stream'); let wanted = true, hello = null;
-  liveEs.addEventListener('hello', e => { hello = JSON.parse(e.data); $('liveMsg').textContent = `Connected to the bridge on ${nodeName(hello)}.`; if (wanted) startLive(hello); });
-  liveEs.addEventListener('link', e => liveLink(JSON.parse(e.data)));
+  liveEs = new EventSource('/api/stream'); let wanted = true, hello = null; let lastReg = [];
+  liveEs.addEventListener('hello', e => { hello = JSON.parse(e.data); $('liveMsg').textContent = `Connected to the bridge on ${nodeName(hello)}.`; if (wanted && source !== 'csi') startLive(hello); });
+  liveEs.addEventListener('link', e => { if (source !== 'csi') liveLink(JSON.parse(e.data)); });
   liveEs.addEventListener('scan', e => { startLive.lastScan = JSON.parse(e.data).aps || []; if (source === 'live') { live.aps = startLive.lastScan; rebuildLive(); } });
-  liveEs.addEventListener('lan', e => liveLan(JSON.parse(e.data)));
+  liveEs.addEventListener('lan', e => { if (source !== 'csi') liveLan(JSON.parse(e.data)); });
+  liveEs.addEventListener('nodes', e => {
+    lastReg = JSON.parse(e.data).nodes || [];
+    if ((csiWanted && lastReg.length) || source === 'csi') enterCsi(lastReg);
+    $('resumeCsi').hidden = !(lastReg.length && source !== 'csi');
+  });
+  liveEs.addEventListener('csi', e => ingestCsi(JSON.parse(e.data)));
   liveEs.onerror = () => { $('liveMsg').textContent = hello ? 'Lost the bridge. Is bridge.py still running? Retrying.' : 'No bridge answered on this address.'; };
-  $('backSimLive').addEventListener('click', () => { wanted = false; startSim(); });
-  $('goLive').addEventListener('click', () => { wanted = true; if (hello) startLive(hello); });
+  $('backSimLive').addEventListener('click', () => { wanted = false; csiWanted = false; startSim(); $('resumeCsi').hidden = !lastReg.length; });
+  $('goLive').addEventListener('click', () => { wanted = true; csiWanted = false; if (hello) startLive(hello); });
+  $('resumeCsi').addEventListener('click', () => { csiWanted = true; if (lastReg.length) enterCsi(lastReg); });
+  $('recalCsi').addEventListener('click', () => { if (csi) rebuildCsiSensor(csi.fs, csi.nsub); });
 }
+
+/* ───────────────────────── CSI nodes: real ESP32 boards ─────────────────────────
+   Each node streams the channel of its own link to the router. Several nodes placed
+   around the room give the decoder enough crossing links to map where a body is. */
+const NODE_DEFAULTS = [[-3.0, -2.0], [3.0, -2.0], [3.0, 2.0], [-3.0, 2.0], [0.0, 2.3], [-3.3, 0.0]];
+const ROUTER_DEFAULT = [0.0, -2.6];
+const csiGroup = new THREE.Group(); scene.add(csiGroup);
+let csi = null, csiWanted = true;
+function leaveCsi() { if (csi) { disposeGroup(csiGroup); csi = null; } $('csiCard').hidden = true; $('resumeCsi').hidden = true; }
+function csiGeometry() { return csi.order.map(id => [csi.place[id], csi.router]); }
+function rebuildCsiSensor(fs, nsub) {
+  csi.fs = fs; csi.nsub = nsub; const f = Math.max(2, Math.min(60, fs || 20));
+  sensor = new Sensor(nsub, f, csi.order.length || 1, csi.order.length ? csiGeometry() : null, { calN: Math.round(f * 4), minNoise: 0.02 });
+  linkNames = csi.order.map(id => 'Node ' + id); buildWaterfall(nsub); selLink = -1; trailN = 0;
+}
+function csiMarker(text, color, big) {
+  const g = new THREE.Group(), h = big ? 1.1 : 0.9;
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, h), new THREE.MeshBasicMaterial({ color: 0x3a4d70 })); pole.position.y = h / 2;
+  const head = new THREE.Mesh(big ? new THREE.BoxGeometry(0.22, 0.14, 0.22) : new THREE.OctahedronGeometry(0.12), new THREE.MeshBasicMaterial({ color })); head.position.y = h;
+  const l = label(text, big ? '#f2a33a' : '#cfe0ff', 0.26); l.position.y = h + 0.3;
+  g.add(pole, head, l);
+  return g;
+}
+function buildCsiScene() {
+  disposeGroup(csiGroup); csi.markers = {};
+  const rm = csiMarker('Router', 0xf2a33a, true); rm.position.set(csi.router[0], 0, csi.router[1]); csiGroup.add(rm); csi.markers.router = rm;
+  const pos = new Float32Array(csi.order.length * 6);
+  csi.order.forEach((id, i) => { const p = csi.place[id], m = csiMarker('N' + id, 0x46d9e6, false); m.position.set(p[0], 0, p[1]); csiGroup.add(m); csi.markers[id] = m; pos.set([csi.router[0], 1, csi.router[1], p[0], 1, p[1]], i * 6); });
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(csi.order.length * 6), 3));
+  csi.lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })); csiGroup.add(csi.lines);
+}
+function moveCsiMarkers() {
+  csi.markers.router.position.set(csi.router[0], 0, csi.router[1]);
+  const pos = csi.lines.geometry.attributes.position;
+  csi.order.forEach((id, i) => { const p = csi.place[id]; csi.markers[id].position.set(p[0], 0, p[1]); pos.setXYZ(i * 2, csi.router[0], 1, csi.router[1]); pos.setXYZ(i * 2 + 1, p[0], 1, p[1]); });
+  pos.needsUpdate = true;
+}
+function enterCsi(reg) {
+  if (source !== 'csi') {
+    leaveLive(); source = 'csi'; csi = { order: [], place: {}, router: ROUTER_DEFAULT.slice(), markers: {}, nsub: 52, fs: 20, reg: [], lines: null };
+    rig.clear(); linkLines = null; zone = null;
+    const L = ['Mapped from your CSI nodes', 'Person position', 'Breathing', 'Strongest node', 'CSI packets'];
+    ['readTitle', 'lPos', 'lBpm', 'lLink', 'lPkt'].forEach((id, i) => $(id).textContent = L[i]);
+    roomBox.visible = true; heat.visible = $('showHeat').checked; $('lanCard').hidden = true; $('legend').hidden = true;
+    $('linkPick').hidden = false; $('heatPick').hidden = false; $('simControls').hidden = true; $('backSim').hidden = true;
+    $('backSimLive').hidden = false; $('goLive').hidden = true; $('resumeCsi').hidden = true; $('csiCard').hidden = false;
+    document.body.classList.remove('truth'); frame(false);
+    $('source').textContent = 'Live room map from your ESP32 CSI nodes.';
+  }
+  csi.reg = reg;
+  const ids = reg.map(r => r.id), changed = ids.join() !== csi.order.join();
+  if (changed) {
+    csi.order = ids;
+    ids.forEach((id, i) => { if (!csi.place[id]) csi.place[id] = (NODE_DEFAULTS[i] || [2.5 * Math.cos(i), 1.8 * Math.sin(i)]).slice(); });
+    rebuildCsiSensor(Math.max(...reg.map(r => r.rate), 0) || csi.fs, csi.nsub);
+    buildCsiScene(); linkSel.innerHTML = ''; linkSel.add(new Option('Auto: most disturbed node', '-1')); csi.order.forEach((id, i) => linkSel.add(new Option('Node ' + id, String(i)))); selLink = -1;
+  }
+}
+function ingestCsi(payload) {
+  if (source !== 'csi' || !csi.order.length) return;
+  if (payload.nsub && payload.nsub !== csi.nsub) { rebuildCsiSensor(csi.fs, payload.nsub); buildCsiScene(); }
+  const nsub = csi.nsub, every = Math.max(1, Math.round(sensor.fs / 10));
+  const per = csi.order.map(id => {
+    const nd = payload.nodes[String(id)]; if (!nd) return [];
+    const bin = atob(nd.b64), bytes = new Int8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const fr = [], step = nsub * 2;
+    for (let o = 0; o + step <= bytes.length; o += step) { const re = new Float32Array(nsub), im = new Float32Array(nsub); for (let k = 0; k < nsub; k++) { im[k] = bytes[o + 2 * k]; re[k] = bytes[o + 2 * k + 1]; } fr.push({ re, im }); }
+    return fr;
+  });
+  const maxF = Math.max(0, ...per.map(f => f.length));
+  for (let i = 0; i < maxF; i++) {
+    for (let li = 0; li < csi.order.length; li++) { const f = per[li][i]; if (f) sensor.push(li, f.re, f.im); }
+    sensor.tick(); if (sensor.frames % every === 0) sensor.analyze();
+  }
+}
+function drawCsi(now) {
+  if (!csi.lines) return;
+  const L = sensor.procs.length, shown = selLink >= 0 && selLink < L ? selLink : sensor.strongest;
+  let ymax = 1e-6; for (let l = 0; l < L; l++) ymax = Math.max(ymax, sensor.y[l]);
+  const lc = csi.lines.geometry.attributes.color;
+  for (let l = 0; l < L; l++) { const v = sensor.y[l] / Math.max(ymax, 0.004), c = ramp(0.12 + 0.88 * v); if (l === shown) c.lerp(COL.est, 0.35); lc.setXYZ(l * 2, c.r, c.g, c.b); lc.setXYZ(l * 2 + 1, c.r, c.g, c.b); }
+  lc.needsUpdate = true;
+  if (heat.visible) drawHeat();
+  paintWaterfall(sensor.procs[shown], 'csi' + shown, `CSI amplitude · Node ${csi.order[shown]} · ${sensor.nsub} subcarriers`);
+  drawEstimate(now);
+}
+function drawCsiHud() {
+  const st = $('state'), waiting = !csi.order.length;
+  st.dataset.s = waiting ? 'empty' : sensor.calibrating ? 'calibrating' : sensor.state;
+  st.textContent = waiting ? 'WAITING FOR NODES' : sensor.calibrating ? 'CALIBRATING, KEEP THE ROOM EMPTY' : STATE_TEXT[sensor.state];
+  const e = sensor.est, has = !waiting && e.valid && (sensor.state === 'still' || sensor.state === 'motion');
+  $('rPos').textContent = has ? `x ${e.x.toFixed(1)}  z ${e.z.toFixed(1)}  ±${e.spread.toFixed(1)} m` : '–';
+  $('rBpm').textContent = waiting ? '–' : sensor.state === 'still' ? (sensor.bpmConf > 2.5 ? sensor.bpm.toFixed(1) + ' /min' : 'listening…') : sensor.state === 'motion' ? 'masked by motion' : '–';
+  $('rLink').textContent = waiting || sensor.state === 'empty' || sensor.calibrating ? '–' : 'Node ' + csi.order[sensor.strongest];
+  $('rPkt').textContent = Math.round(csi.reg.reduce((a, r) => a + (r.rate || 0), 0)) + ' /s';
+  $('csiList').replaceChildren(...csi.reg.map(r => { const li = document.createElement('li'), a = document.createElement('b'), b = document.createElement('span'); a.textContent = 'Node ' + r.id; a.style.fontWeight = '400'; b.textContent = `${r.rssi == null ? '?' : r.rssi} dBm · ${(r.rate || 0).toFixed(0)}/s`; li.append(a, b); return li; }));
+}
+
 
 /* ───────────────────────── UI wiring ───────────────────────── */
 document.querySelectorAll('[data-scn]').forEach(b => b.addEventListener('click', () => { sim.setScenario(b.dataset.scn); document.querySelectorAll('[data-scn]').forEach(o => o.setAttribute('aria-pressed', o === b)); }));
 $('showTruth').addEventListener('change', e => document.body.classList.toggle('truth', e.target.checked && source === 'sim'));
-$('showHeat').addEventListener('change', e => heat.visible = e.target.checked && source === 'sim');
+$('showHeat').addEventListener('change', e => heat.visible = e.target.checked && (source === 'sim' || source === 'csi'));
 $('showWf').addEventListener('change', e => wfGroup.visible = e.target.checked);
 $('recal').addEventListener('click', () => { sim.clearRoom(3.4); const s = new Sensor(52, 50, sim.links.length, sim.links); sensor = s; trailN = 0; });
 linkSel.addEventListener('change', () => selLink = Number(linkSel.value));
@@ -699,15 +815,36 @@ $('file').addEventListener('change', async e => {
   catch (err) { $('fileMsg').textContent = err.message; }
   e.target.value = '';
 });
-// click (not drag) on the floor sends the walker there
 const ray = new THREE.Raycaster(), floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0); let down = null;
+function floorHit(e) {
+  const r = renderer.domElement.getBoundingClientRect(), hit = new THREE.Vector3();
+  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), camera);
+  return ray.ray.intersectPlane(floor, hit) ? hit : null;
+}
+// click (not drag) on the floor sends the walker there (simulation only)
 renderer.domElement.addEventListener('pointerdown', e => down = [e.clientX, e.clientY]);
 renderer.domElement.addEventListener('pointerup', e => {
   if (!down || source !== 'sim' || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;
-  const r = renderer.domElement.getBoundingClientRect(), hit = new THREE.Vector3();
-  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), camera);
-  if (ray.ray.intersectPlane(floor, hit) && Math.abs(hit.x) < ROOM.w / 2 - 0.4 && Math.abs(hit.z) < ROOM.d / 2 - 0.4) { sim.goTo(hit.x, hit.z); document.querySelectorAll('[data-scn]').forEach(o => o.setAttribute('aria-pressed', 'false')); }
+  const hit = floorHit(e);
+  if (hit && Math.abs(hit.x) < ROOM.w / 2 - 0.4 && Math.abs(hit.z) < ROOM.d / 2 - 0.4) { sim.goTo(hit.x, hit.z); document.querySelectorAll('[data-scn]').forEach(o => o.setAttribute('aria-pressed', 'false')); }
 });
+// in CSI mode, drag the node and router markers onto their real positions
+let csiDrag = null;
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (source !== 'csi' || !csi.order.length) return;
+  const hit = floorHit(e); if (!hit) return;
+  let pick = null, best = 0.7;
+  const cands = csi.order.map(id => ['node', id, csi.place[id]]); cands.push(['router', null, csi.router]);
+  for (const [kind, id, p] of cands) { const d = Math.hypot(hit.x - p[0], hit.z - p[1]); if (d < best) { best = d; pick = [kind, id]; } }
+  if (pick) { csiDrag = pick; controls.enabled = false; }
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!csiDrag) return; const hit = floorHit(e); if (!hit) return;
+  const x = clamp(hit.x, -ROOM.w / 2 + 0.2, ROOM.w / 2 - 0.2), z = clamp(hit.z, -ROOM.d / 2 + 0.2, ROOM.d / 2 - 0.2);
+  if (csiDrag[0] === 'router') csi.router = [x, z]; else csi.place[csiDrag[1]] = [x, z];
+  moveCsiMarkers(); sensor.setGeometry(csiGeometry());
+});
+addEventListener('pointerup', () => { if (csiDrag) { csiDrag = null; controls.enabled = true; } });
 
 /* ───────────────────────── drawing the decoded state ───────────────────────── */
 function paintWaterfall(pr, key, text) {
@@ -719,23 +856,7 @@ function paintWaterfall(pr, key, text) {
   }
   pos.needsUpdate = col.needsUpdate = true; pr.wfDirty = false; paintWaterfall.last = key; setWfLabel(text);
 }
-function drawScene(now) {
-  if (source === 'live') return drawLive(now);
-  const L = sensor.procs.length, shown = selLink >= 0 ? selLink : sensor.strongest;
-  // links: brightness = disturbance
-  let ymax = 1e-6; for (let l = 0; l < L; l++) ymax = Math.max(ymax, sensor.y[l]);
-  const lc = linkLines.geometry.attributes.color;
-  for (let l = 0; l < L; l++) { const v = sensor.y[l] / Math.max(ymax, 0.004), c = ramp(0.12 + 0.88 * v); if (l === shown) c.lerp(COL.est, 0.35); lc.setXYZ(l * 2, c.r, c.g, c.b); lc.setXYZ(l * 2 + 1, c.r, c.g, c.b); }
-  lc.needsUpdate = true;
-  if (zone) zone.material.opacity = 0.06 + 0.5 * clamp(sensor.y[0] / 0.05, 0, 1);
-  // heat map
-  if (heat.visible) {
-    const pos = heatGeo.attributes.position, col = heatGeo.attributes.color;
-    for (let p = 0; p < GX * GZ; p++) { const v = sensor.img[p]; pos.setY(p, v * 0.9); const c = ramp(v); col.setXYZ(p, c.r * v, c.g * v, c.b * v); }
-    pos.needsUpdate = col.needsUpdate = true;
-  }
-  paintWaterfall(sensor.procs[shown], shown, `received CSI amplitude · ${linkNames[shown]} · ${sensor.nsub} subcarriers`);
-  // estimate
+function drawEstimate(now) {
   const e = sensor.est, showEst = !!sensor.geo && e.valid && sensor.state !== 'empty' && sensor.state !== 'calibrating';
   estFig.visible = showEst;
   if (showEst) {
@@ -748,6 +869,26 @@ function drawScene(now) {
     }
   }
   trail.visible = !!sensor.geo && trailN > 1;
+}
+function drawHeat() {
+  if (!heat.visible) return;
+  const pos = heatGeo.attributes.position, col = heatGeo.attributes.color;
+  for (let p = 0; p < GX * GZ; p++) { const v = sensor.img[p]; pos.setY(p, v * 0.9); const c = ramp(v); col.setXYZ(p, c.r * v, c.g * v, c.b * v); }
+  pos.needsUpdate = col.needsUpdate = true;
+}
+function drawScene(now) {
+  if (source === 'live') return drawLive(now);
+  if (source === 'csi') return drawCsi(now);
+  const L = sensor.procs.length, shown = selLink >= 0 ? selLink : sensor.strongest;
+  // links: brightness = disturbance
+  let ymax = 1e-6; for (let l = 0; l < L; l++) ymax = Math.max(ymax, sensor.y[l]);
+  const lc = linkLines.geometry.attributes.color;
+  for (let l = 0; l < L; l++) { const v = sensor.y[l] / Math.max(ymax, 0.004), c = ramp(0.12 + 0.88 * v); if (l === shown) c.lerp(COL.est, 0.35); lc.setXYZ(l * 2, c.r, c.g, c.b); lc.setXYZ(l * 2 + 1, c.r, c.g, c.b); }
+  lc.needsUpdate = true;
+  if (zone) zone.material.opacity = 0.06 + 0.5 * clamp(sensor.y[0] / 0.05, 0, 1);
+  if (heat.visible) drawHeat();
+  paintWaterfall(sensor.procs[shown], shown, `received CSI amplitude · ${linkNames[shown]} · ${sensor.nsub} subcarriers`);
+  drawEstimate(now);
   truFig.visible = source === 'sim' && document.body.classList.contains('truth') && sim.person.present;
   if (truFig.visible) truFig.position.set(sim.person.x, 0, sim.person.z);
 }
@@ -774,6 +915,7 @@ function drawScope() {
 const STATE_TEXT = { calibrating: 'CALIBRATING ON EMPTY ROOM', empty: 'ROOM EMPTY', still: 'PERSON PRESENT, STILL', motion: 'PERSON MOVING' };
 function drawHud() {
   if (source === 'live') return drawLiveHud();
+  if (source === 'csi') return drawCsiHud();
   const st = $('state'); st.dataset.s = sensor.state; st.textContent = STATE_TEXT[sensor.state];
   const e = sensor.est, has = sensor.geo && e.valid && (sensor.state === 'still' || sensor.state === 'motion');
   $('rPos').textContent = !sensor.geo ? 'needs 3+ links' : has ? `x ${e.x.toFixed(1)}  z ${e.z.toFixed(1)}  ±${e.spread.toFixed(1)} m` : '–';
@@ -791,7 +933,7 @@ function drawHud() {
 const reB = new Float32Array(256), imB = new Float32Array(256);
 let last = performance.now(), acc = 0, round = 0, hudT = 0, breathT = 0;
 function pump(dt) {
-  if (source === 'live') { acc = 0; return; }             // live samples arrive from the bridge, not from a clock
+  if (source === 'live' || source === 'csi') { acc = 0; return; } // live/CSI samples arrive from the bridge, not from a clock
   acc += Math.min(dt, 0.1); const step = 1 / sensor.fs, every = Math.max(1, Math.round(sensor.fs / 10));
   while (acc >= step) {
     acc -= step;
@@ -812,7 +954,7 @@ function loop(now) {
   controls.update(); renderer.render(scene, camera); requestAnimationFrame(loop);
 }
 startSim(); resize(); connectLive(); frame(false);
-window.__wifi = { get sensor() { return sensor; }, get sim() { return sim; }, pump, parseCsiCsv, startReplay };
+window.__wifi = { get src() { return source; }, get csi() { return csi; }, get sensor() { return sensor; }, get sim() { return sim; }, pump, parseCsiCsv, startReplay };
 requestAnimationFrame(loop);
 </script>
 </body>
