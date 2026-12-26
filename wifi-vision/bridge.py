@@ -197,14 +197,20 @@ def parse_termux(conn_text, scan_text):
         try:
             ssid = str(d.get("ssid") or "").replace("<unknown ssid>", "").strip('"')
             bssid = d.get("bssid")
-            return {"ssid": ssid, "bssid": norm_mac(bssid) if bssid and re.fullmatch(MAC_RE, bssid) else "name:" + ssid,
-                    "rssi": float(pick(d, "rssi", "level", "signal")),
-                    "freq": int(float(pick(d, "frequency_mhz", "frequency", "center_frequency_mhz", "freq")))}
+            out = {"ssid": ssid, "bssid": norm_mac(bssid) if bssid and re.fullmatch(MAC_RE, bssid) else "name:" + ssid,
+                   "rssi": float(pick(d, "rssi", "level", "signal", "signal_strength"))}
+            if not -127 < out["rssi"] < 0:               # Android reports -127 when it has no reading
+                return None
+            try:
+                out["freq"] = int(float(pick(d, "frequency_mhz", "frequency", "center_frequency_mhz", "freq")))
+            except (KeyError, TypeError, ValueError):
+                out["freq"] = 2437                       # frequency missing: assume 2.4 GHz channel 6 so the rest still works
+            return out
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
     try:
         c = json.loads(conn_text)
-        link = net(c) if c.get("supplicant_state", "COMPLETED") == "COMPLETED" else None
+        link = net(c)
         if link and c.get("link_speed_mbps"):
             link["rate"] = float(c["link_speed_mbps"])
     except (ValueError, AttributeError):
@@ -279,8 +285,24 @@ class Termux:
         run(["termux-wake-lock"], timeout=5)             # keep reading while the browser is in front
 
     def link(self):
+        t = time.time()
         self.raw = run(["termux-wifi-connectioninfo"])
+        self.took = time.time() - t
         return parse_termux(self.raw, "[]")[0]
+
+    def hint(self):
+        """Why the last reading failed, in plain words."""
+        raw = self.raw.strip()
+        if not raw:
+            if self.took > 8:
+                return ("The Termux:API app did not answer. Install the Termux:API app (a separate app from Termux, from the same store "
+                        "you got Termux from: F-Droid or GitHub), open it once, then run the bridge again.")
+            return "termux-wifi-connectioninfo returned nothing. Run: pkg install termux-api"
+        if "API_ERROR" in raw or "error" in raw.lower():
+            return "Termux:API reported an error: " + raw[:300]
+        if "-127" in raw or '"supplicant_state": "DISCONNECTED"' in raw:
+            return "Android says WiFi is not connected (or is hiding it). Connect to WiFi, switch Location on, and allow Location for Termux:API."
+        return "Termux:API answered, but not in a form the bridge understands yet. It returned: " + raw[:400]
 
     def scan(self):
         return parse_termux("{}", run(["termux-wifi-scaninfo"], timeout=20))[1]
@@ -411,7 +433,7 @@ def poll(state, sampler, demo):
         while True:
             t = time.time()
             got = sampler.link()
-            state.put("link", {"t": t, **(got or {"rssi": None})})
+            state.put("link", {"t": t, **(got or {"rssi": None, "hint": sampler.hint() if hasattr(sampler, "hint") else ""})})
             time.sleep(max(0.0, period - (time.time() - t)))
 
     def slow_loop():
@@ -509,13 +531,13 @@ def main():
             print(run(["termux-wifi-scaninfo"], timeout=20).strip()[:600] or "(nothing came back)")
         return
     if isinstance(sampler, Termux) and not (first and first.get("rssi") is not None):
-        print("Termux gave no WiFi reading. Check, in this order:")
-        print("  1. The Termux:API app is installed from the same place as Termux (F-Droid or GitHub, not mixed with Play Store).")
-        print("  2. Android Settings > Apps > Termux:API > Permissions > Location is set to Allow all the time, and Location is switched on.")
-        print("  3. The phone is connected to WiFi.")
-        print("  Run again with --diagnose to see what the commands return.")
+        print("Termux gave no WiFi reading (each try took %.1f s)." % sampler.took)
+        print(sampler.hint())
+        print("The bridge keeps trying, so you can fix it while this runs.")
     if first and first.get("rssi") is not None:
         print("Connected: %s at %s dBm" % (first.get("ssid") or "(name hidden)", first["rssi"]))
+    elif isinstance(sampler, Termux):
+        pass
     else:
         print("No WiFi signal reading yet. Is this computer on WiFi (not a cable)? The page will wait.")
     if isinstance(sampler, Mac) and not sampler.cw:

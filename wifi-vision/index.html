@@ -595,7 +595,7 @@ function startLive(hello) {
   live = { hello, fs, link: null, aps: [], lan: [], rssi: [], score: [], rowT: 0, linkLine: null, zone: null, spec: { n: SPEC_N, wf: new Float32Array(WF_ROWS * SPEC_N), wp: 0, wfDirty: true } };
   if (startLive.lastScan) live.aps = startLive.lastScan;
   buildWaterfall(SPEC_N, ['2.4 GHz band   |   5 GHz band', 'now', '1 min ago']); linkNames = ['WiFi link'];
-  $('source').textContent = `Live from the WiFi card of ${nodeName(hello)}, read through ${hello.os}.` + (fs < 2 ? ' Readings arrive too slowly on this system to see movement.' : '');
+  $('source').textContent = `Live from the WiFi card of ${nodeName(hello)}, read through ${hello.os}.` + (fs < 0.8 ? ' Readings arrive too slowly on this system to see movement.' : '');
   $('simControls').hidden = true; $('backSim').hidden = true; $('goLive').hidden = true; document.body.classList.remove('truth'); setMode(true); frame(true); rebuildLive();
 }
 function liveAps() {                                          // scan list with the connected network marked and kept fresh
@@ -628,7 +628,8 @@ function rebuildLive() {
   }
 }
 function liveLink(d) {
-  if (source !== 'live') return; const had = live.link && live.link.rssi != null; live.link = d; if (d.rssi == null) return;
+  if (source !== 'live') return; const had = live.link && live.link.rssi != null; live.link = d; if (d.rssi == null) { if (d.hint) $('liveMsg').textContent = d.hint; return; }
+  if (!had) $('liveMsg').textContent = `Connected to the bridge on ${nodeName(live.hello)}.`;
   live.rssi.push(d.rssi); if (live.rssi.length > 300) live.rssi.shift();
   reB[0] = 10 ** ((d.rssi + 60) / 20); imB[0] = 0; sensor.push(0, reB, imB); sensor.tick(); sensor.analyze();   // dB to linear amplitude, then the same detector as CSI
   live.score.push(sensor.M || 0); if (live.score.length > 300) live.score.shift();
@@ -647,7 +648,7 @@ function drawLive(now) {
     }
     sp.wp = (sp.wp + 1) % WF_ROWS; sp.wfDirty = true;
   }
-  paintWaterfall(live.spec, 'live', 'what this computer hears · every network in range, by frequency');
+  paintWaterfall(live.spec, 'live', 'what this device hears · every network in range, by frequency');
   const moving = sensor.state === 'motion', v = clamp(sensor.y[0] / 0.4, 0, 1);
   if (live.linkLine) live.linkLine.material.color.copy(ramp(moving ? 1 : 0.5 + 0.3 * v));
   if (live.zone) live.zone.material.opacity = moving ? 0.35 + 0.15 * Math.sin(now / 120) : 0.04 + 0.2 * v;
@@ -655,7 +656,7 @@ function drawLive(now) {
 const LIVE_TEXT = { calibrating: 'LEARNING THE QUIET LEVEL, KEEP STILL', empty: 'LINK QUIET', still: 'SIGNAL LEVEL SHIFTED', motion: 'MOVEMENT ON THE LINK' };
 function drawLiveHud() {
   const st = $('state'), l = live.link, ok = l && l.rssi != null;
-  st.dataset.s = ok ? sensor.state : 'calibrating'; st.textContent = !ok ? 'NO WIFI SIGNAL READING YET' : live.fs < 2 && sensor.state !== 'calibrating' ? 'CONNECTED, TOO SLOW FOR MOVEMENT' : LIVE_TEXT[sensor.state];
+  st.dataset.s = ok ? sensor.state : 'calibrating'; st.textContent = !ok ? 'NO WIFI SIGNAL READING YET' : live.fs < 0.8 && sensor.state !== 'calibrating' ? 'CONNECTED, TOO SLOW FOR MOVEMENT' : LIVE_TEXT[sensor.state];
   $('rPos').textContent = ok ? (l.ssid || 'name hidden by the system') : '–';
   $('rBpm').textContent = ok ? `${Math.round(l.rssi)} dBm${l.freq ? ' · ch ' + chanOf(l.freq) + ' · ~' + fmtM(estDist(l.rssi, l.freq)) : ''}` : '–';
   $('rLink').textContent = live.aps.length || '–';
