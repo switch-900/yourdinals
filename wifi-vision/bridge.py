@@ -6,11 +6,13 @@ connected network, the list of networks in range, devices in the ARP table)
 and serves it, together with the 3D page, on http://localhost:8765.
 
     python3 bridge.py            # real data from this machine
+    python3 bridge.py --lan      # also let other devices on this WiFi open the page
     python3 bridge.py --demo     # synthetic data, to try the page without WiFi
 
-Standard library only. It listens on 127.0.0.1 only and sends nothing to
-any other host. It runs read-only OS commands: iw / nmcli on Linux,
-netsh on Windows, CoreWLAN or system_profiler on macOS, and arp / ip neigh.
+Standard library only. It listens on 127.0.0.1 unless you pass --lan, and
+sends nothing to any other host. It runs read-only OS commands: iw / nmcli on
+Linux, netsh on Windows, CoreWLAN or system_profiler on macOS, the Termux:API
+WiFi commands on Android, and arp / ip neigh.
 """
 import argparse
 import json
@@ -183,6 +185,28 @@ def parse_system_profiler(text):
     return None, []
 
 
+def parse_termux(conn_text, scan_text):
+    """termux-wifi-connectioninfo and termux-wifi-scaninfo (Android, Termux:API)  ->  (link, aps)"""
+    def net(d):
+        try:
+            return {"ssid": (d.get("ssid") or "").replace("<unknown ssid>", ""), "bssid": norm_mac(d["bssid"]),
+                    "rssi": float(d["rssi"]), "freq": int(d["frequency_mhz"])}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+    try:
+        c = json.loads(conn_text)
+        link = net(c) if c.get("supplicant_state", "COMPLETED") == "COMPLETED" else None
+        if link and c.get("link_speed_mbps"):
+            link["rate"] = float(c["link_speed_mbps"])
+    except (ValueError, AttributeError):
+        link = None
+    try:
+        aps = [n for n in map(net, json.loads(scan_text)) if n]
+    except (ValueError, TypeError):
+        aps = []
+    return link, aps
+
+
 def parse_arp(text):
     """Works on `ip neigh`, `arp -a` (macOS, Linux) and `arp -a` (Windows)."""
     seen = {}
@@ -231,6 +255,24 @@ class Linux:
 
     def neighbours(self):
         return parse_arp(run(["ip", "neigh"]) or run(["arp", "-a"]))
+
+
+class Termux:
+    """Android phone or tablet: install Termux and Termux:API, then `pkg install python termux-api`."""
+    name, rate = "Android (Termux:API)", 1.0
+
+    def link(self):
+        return parse_termux(run(["termux-wifi-connectioninfo"]), "[]")[0]
+
+    def scan(self):
+        return parse_termux("{}", run(["termux-wifi-scaninfo"], timeout=20))[1]
+
+    def gateway(self):
+        m = re.search(r"default via (\S+)", run(["ip", "route", "show", "table", "all"]))
+        return m.group(1) if m else None
+
+    def neighbours(self):
+        return parse_arp(run(["ip", "neigh"]))
 
 
 class Windows:
@@ -364,8 +406,9 @@ def poll(state, sampler, demo):
             devs = sampler.neighbours()
             for d in devs:
                 d["role"] = "router" if d["ip"] == gw else ""
+                d["mac"] = d["mac"][:8]                    # maker prefix only; the page never needs the full address
             if me:
-                devs.insert(0, {"ip": me, "mac": "", "role": "this computer"})
+                devs.insert(0, {"ip": me, "mac": "", "role": "bridge device"})
             state.put("lan", {"devices": devs, "gateway": gw})
             time.sleep(10)
 
@@ -373,8 +416,8 @@ def poll(state, sampler, demo):
         threading.Thread(target=fn, daemon=True).start()
 
 
-def make_handler(state, sampler, port):
-    allowed = {"localhost:%d" % port, "127.0.0.1:%d" % port}
+def make_handler(state, sampler, port, lan_hosts=()):
+    allowed = {"%s:%d" % (h, port) for h in ("localhost", "127.0.0.1", *lan_hosts)}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -427,10 +470,11 @@ def make_handler(state, sampler, port):
 def main():
     ap = argparse.ArgumentParser(description="Serve this computer's WiFi readings to the wifi-vision page.")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--lan", action="store_true", help="let other devices on this network open the page (default: this computer only)")
     ap.add_argument("--demo", action="store_true", help="synthetic data instead of the real WiFi card")
     args = ap.parse_args()
     system = platform.system()
-    sampler = Demo() if args.demo else Linux() if system == "Linux" else Windows() if system == "Windows" else Mac() if system == "Darwin" else None
+    sampler = Demo() if args.demo else Termux() if shutil.which("termux-wifi-connectioninfo") else Linux() if system == "Linux" else Windows() if system == "Windows" else Mac() if system == "Darwin" else None
     if sampler is None:
         raise SystemExit("Unsupported system: " + system)
     first = sampler.link()
@@ -443,9 +487,14 @@ def main():
         print("Tip: `pip3 install pyobjc-framework-CoreWLAN` gives 5 readings a second instead of one every few seconds.")
     state = State()
     poll(state, sampler, args.demo)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, sampler, args.port))
+    ip = local_ip() if args.lan else None
+    names = [h for h in (ip, socket.gethostname(), socket.gethostname() + ".local") if h] if args.lan else []
+    server = ThreadingHTTPServer(("0.0.0.0" if args.lan else "127.0.0.1", args.port), make_handler(state, sampler, args.port, names))
     server.daemon_threads = True
     print("Open http://localhost:%d  (Ctrl+C to stop)" % args.port)
+    if args.lan:
+        print("Other devices on this network: http://%s:%d" % (ip or socket.gethostname(), args.port))
+        print("Anyone on this network can open that address and see the readings. Stop the bridge to end it.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

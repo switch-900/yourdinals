@@ -26,14 +26,23 @@ A web page cannot read the WiFi card, so `wifi-vision/bridge.py` does it locally
 (Python 3, standard library only):
 
     python3 wifi-vision/bridge.py     # then open http://localhost:8765
+    python3 wifi-vision/bridge.py --lan    # also prints an address for phones and tablets on the same WiFi
     python3 wifi-vision/bridge.py --demo   # synthetic data, no WiFi needed
 
 It reads the connected network's signal strength a few times a second, the
 networks in range, and the ARP table, using `iw`/`nmcli` (Linux), `netsh`
 (Windows) or CoreWLAN/`system_profiler` (macOS). It listens on 127.0.0.1 only
-and sends nothing elsewhere. The page then shows every network on a ring at its
+unless you pass `--lan`, and sends nothing elsewhere. With `--lan`, anyone on
+that network can open the page and see the readings. The page then shows every network on a ring at its
 estimated distance, a spectrum wall of what the card hears, and flags movement
 that disturbs your link. An ordinary WiFi card reports signal strength only, so
 live mode gives no position or breathing; those need CSI hardware such as an
 ESP32. On macOS, `pip3 install pyobjc-framework-CoreWLAN` gives 5 readings a
 second instead of one every few seconds.
+
+One device does the reading; every other device just views. The reading device
+can be a laptop, a Raspberry Pi, or an Android phone running Termux with
+Termux:API (`pkg install python termux-api`, and grant location permission).
+iPhones and iPads can view but cannot be the reading device: iOS gives no app
+or browser access to these readings.
+
